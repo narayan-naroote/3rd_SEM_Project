@@ -1,94 +1,246 @@
-import type { AuthUser } from '../types/marketplace';
+import { useEffect, useRef, useState } from 'react';
+import { Bell, CheckCheck, LogOut, Store } from 'lucide-react';
+import type { AuthUser, Notification } from '../types/marketplace';
 
-export type AppPage = 'landing' | 'customer' | 'owner' | 'auth';
+export type AppPage = 'landing' | 'about' | 'customer' | 'owner' | 'auth';
 
 interface NavbarProps {
   currentPage: AppPage;
   user: AuthUser | null;
+  notifications: Notification[];
+  unreadCount: number;
   onNavigate: (page: AppPage) => void;
   onLogout: () => void;
+  onMarkNotificationRead: (id: number) => void;
+  onMarkAllNotificationsRead: () => void;
 }
 
 /**
- * Top navigation bar following a clean 3-zone structure:
- * Zone 1: Brand wordmark | Zone 2: Single-line navigation links | Zone 3: Primary auth action
+ * Sticky top navigation bar displaying:
+ * - Store icon + exact brand title "Local Business Market Place" on the top-left
+ * - Exact navigation order: Home | About Us | Customer Portal | Owner Portal
+ * - [Notification Bell] + [Login / Sign Up or User Name + Logout]
  */
-export function Navbar({ currentPage, user, onNavigate, onLogout }: NavbarProps) {
+export function Navbar({
+  currentPage,
+  user,
+  notifications,
+  unreadCount,
+  onNavigate,
+  onLogout,
+  onMarkNotificationRead,
+  onMarkAllNotificationsRead,
+}: NavbarProps) {
+  const [dropdownOpen, setDropdownOpen] = useState(false);
+  const dropdownRef = useRef<HTMLDivElement>(null);
+
+  // Close notification dropdown on outside click or Escape key
+  useEffect(() => {
+    function handleClickOutside(event: MouseEvent) {
+      if (dropdownRef.current && !dropdownRef.current.contains(event.target as Node)) {
+        setDropdownOpen(false);
+      }
+    }
+    function handleKeyDown(event: KeyboardEvent) {
+      if (event.key === 'Escape') {
+        setDropdownOpen(false);
+      }
+    }
+
+    document.addEventListener('mousedown', handleClickOutside);
+    document.addEventListener('keydown', handleKeyDown);
+    return () => {
+      document.removeEventListener('mousedown', handleClickOutside);
+      document.removeEventListener('keydown', handleKeyDown);
+    };
+  }, []);
+
+  function formatNotificationTime(isoOrSqlTime: string): string {
+    const parsed = new Date(isoOrSqlTime.includes('T') ? isoOrSqlTime : `${isoOrSqlTime}Z`);
+    if (Number.isNaN(parsed.getTime())) return isoOrSqlTime;
+    return parsed.toLocaleString('en-IN', {
+      day: 'numeric',
+      month: 'short',
+      hour: 'numeric',
+      minute: '2-digit',
+      hour12: true,
+    });
+  }
+
+  const navLinkClass = (page: AppPage) =>
+    `py-1 whitespace-nowrap shrink-0 transition-colors hover:text-slate-900 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 rounded ${
+      currentPage === page
+        ? 'text-blue-700 font-semibold underline underline-offset-8 decoration-2'
+        : ''
+    }`;
+
   return (
-    <header className="sticky top-0 z-30 bg-white/95 backdrop-blur border-b border-slate-200">
-      <div className="max-w-6xl mx-auto px-4 sm:px-6 h-16 flex items-center justify-between gap-8">
-        {/* Zone 1: Single-line Brand Wordmark */}
+    <header className="sticky top-0 z-30 bg-white/95 backdrop-blur border-b border-slate-200 shadow-sm">
+      <div className="max-w-6xl mx-auto px-4 sm:px-6 h-16 flex items-center justify-between gap-4 lg:gap-8">
+        {/* Top-Left Brand Wordmark with Store Icon */}
         <button
           type="button"
           onClick={() => onNavigate('landing')}
-          className="text-base sm:text-lg font-bold tracking-tight text-slate-900 hover:text-blue-700 transition-colors whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 rounded"
+          className="inline-flex items-center gap-2 text-base sm:text-lg font-bold tracking-tight text-slate-900 hover:text-blue-700 transition-colors whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 rounded"
         >
-          Local Business Marketplace
+          <span className="w-8 h-8 rounded-lg bg-blue-700 text-white flex items-center justify-center shrink-0">
+            <Store className="w-4 h-4" aria-hidden="true" />
+          </span>
+          <span>Local Business Market Place</span>
         </button>
 
-        {/* Zone 2: Concise single-line navigation links */}
+        {/* Exact Order: Home | About Us | Customer Portal | Owner Portal */}
         <nav
           aria-label="Primary Navigation"
-          className="hidden md:flex items-center gap-6 text-sm font-medium text-slate-600"
+          className="hidden md:flex items-center gap-5 lg:gap-6 text-sm font-medium text-slate-600"
         >
-          <button
-            type="button"
-            onClick={() => onNavigate('landing')}
-            className={`py-1 whitespace-nowrap shrink-0 transition-colors hover:text-slate-900 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 rounded ${
-              currentPage === 'landing'
-                ? 'text-blue-700 underline underline-offset-8 decoration-2'
-                : ''
-            }`}
-          >
+          <button type="button" onClick={() => onNavigate('landing')} className={navLinkClass('landing')}>
             Home
+          </button>
+          <button type="button" onClick={() => onNavigate('about')} className={navLinkClass('about')}>
+            About Us
           </button>
           <button
             type="button"
             onClick={() => onNavigate('customer')}
-            className={`py-1 whitespace-nowrap shrink-0 transition-colors hover:text-slate-900 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 rounded ${
-              currentPage === 'customer'
-                ? 'text-blue-700 underline underline-offset-8 decoration-2'
-                : ''
-            }`}
+            className={navLinkClass('customer')}
           >
             Customer Portal
           </button>
-          <button
-            type="button"
-            onClick={() => onNavigate('owner')}
-            className={`py-1 whitespace-nowrap shrink-0 transition-colors hover:text-slate-900 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 rounded ${
-              currentPage === 'owner'
-                ? 'text-blue-700 underline underline-offset-8 decoration-2'
-                : ''
-            }`}
-          >
+          <button type="button" onClick={() => onNavigate('owner')} className={navLinkClass('owner')}>
             Owner Portal
           </button>
         </nav>
 
-        {/* Zone 3: Single Primary Action */}
-        <div className="flex items-center gap-3 shrink-0">
-          {user ? (
+        {/* Right Controls: [Notification Bell] + [Login / Sign Up or User Name + Logout] */}
+        <div className="flex items-center gap-2.5 sm:gap-3 shrink-0">
+          <div className="relative" ref={dropdownRef}>
             <button
               type="button"
-              onClick={onLogout}
-              className="px-4 py-2 text-sm font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-lg transition-colors whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600"
+              onClick={() => setDropdownOpen((prev) => !prev)}
+              aria-label={`Notifications${user ? ` (${unreadCount} unread)` : ''}`}
+              aria-expanded={dropdownOpen}
+              className="relative p-2 text-slate-600 hover:text-slate-900 hover:bg-slate-100 rounded-lg transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600"
             >
-              Sign Out ({user.name.split(' ')[0]})
+              <Bell className="w-5 h-5" aria-hidden="true" />
+              {user && unreadCount > 0 && (
+                <span className="absolute -top-0.5 -right-0.5 min-w-[18px] h-[18px] px-1 flex items-center justify-center rounded-full bg-red-600 text-white text-[11px] font-bold tabular-nums leading-none">
+                  {unreadCount > 9 ? '9+' : unreadCount}
+                </span>
+              )}
             </button>
+
+            {dropdownOpen && (
+              <div className="absolute right-0 mt-2 w-80 sm:w-96 bg-white border border-slate-200 rounded-xl shadow-lg overflow-hidden z-50">
+                <div className="px-4 py-3 border-b border-slate-200 flex items-center justify-between gap-2">
+                  <span className="text-sm font-bold text-slate-900">
+                    Notifications{' '}
+                    {user && unreadCount > 0 && (
+                      <span className="text-xs font-semibold text-red-600 tabular-nums">
+                        ({unreadCount} new)
+                      </span>
+                    )}
+                  </span>
+                  {user && unreadCount > 0 && (
+                    <button
+                      type="button"
+                      onClick={onMarkAllNotificationsRead}
+                      className="inline-flex items-center gap-1 text-xs font-semibold text-blue-700 hover:underline whitespace-nowrap"
+                    >
+                      <CheckCheck className="w-3.5 h-3.5" aria-hidden="true" />
+                      <span>Mark all as read</span>
+                    </button>
+                  )}
+                </div>
+
+                {!user ? (
+                  <div className="p-5 text-center space-y-3">
+                    <p className="text-xs text-slate-600 leading-relaxed">
+                      Sign in as a Customer or Shop Owner to receive live booking alerts and status
+                      updates.
+                    </p>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setDropdownOpen(false);
+                        onNavigate('auth');
+                      }}
+                      className="px-4 py-2 text-xs font-semibold text-white bg-blue-700 hover:bg-blue-800 rounded-lg transition-colors"
+                    >
+                      Login / Sign Up
+                    </button>
+                  </div>
+                ) : (
+                  <div className="max-h-80 overflow-y-auto divide-y divide-slate-100">
+                    {notifications.length === 0 ? (
+                      <div className="p-6 text-center text-xs text-slate-500">
+                        No notifications yet. Updates on service requests will appear here.
+                      </div>
+                    ) : (
+                      notifications.map((notif) => {
+                        const isUnread = notif.is_read === 0;
+                        return (
+                          <button
+                            key={notif.id}
+                            type="button"
+                            onClick={() => {
+                              if (isUnread) onMarkNotificationRead(notif.id);
+                            }}
+                            className={`w-full text-left px-4 py-3 transition-colors space-y-1 ${
+                              isUnread ? 'bg-blue-50/70 hover:bg-blue-50' : 'hover:bg-slate-50'
+                            }`}
+                          >
+                            <p
+                              className={`text-xs leading-relaxed ${
+                                isUnread ? 'font-semibold text-slate-900' : 'text-slate-600'
+                              }`}
+                            >
+                              {notif.message}
+                            </p>
+                            <p className="text-[11px] text-slate-400 tabular-nums">
+                              {formatNotificationTime(notif.created_at)}
+                              {isUnread ? ' · Unread' : ''}
+                            </p>
+                          </button>
+                        );
+                      })
+                    )}
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
+
+          {user ? (
+            <div className="flex items-center gap-2 shrink-0">
+              <span className="hidden sm:inline-block text-sm font-medium text-slate-700 max-w-[140px] truncate">
+                {user.name}
+              </span>
+              <button
+                type="button"
+                onClick={() => {
+                  setDropdownOpen(false);
+                  onLogout();
+                }}
+                className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs sm:text-sm font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-lg transition-colors whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600"
+              >
+                <LogOut className="w-3.5 h-3.5" aria-hidden="true" />
+                <span>Logout</span>
+              </button>
+            </div>
           ) : (
             <button
               type="button"
               onClick={() => onNavigate('auth')}
-              className="px-4 py-2 text-sm font-semibold text-white bg-blue-700 hover:bg-blue-800 rounded-lg transition-colors whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 focus-visible:ring-offset-2"
+              className="px-3.5 sm:px-4 py-2 text-xs sm:text-sm font-semibold text-white bg-blue-700 hover:bg-blue-800 rounded-lg transition-colors whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 focus-visible:ring-offset-2"
             >
-              Sign In
+              Login / Sign Up
             </button>
           )}
         </div>
       </div>
 
-      {/* Compact mobile navigation row */}
+      {/* Compact mobile navigation row in exact order */}
       <div className="md:hidden border-t border-slate-100 px-4 py-2 flex items-center gap-4 overflow-x-auto text-xs font-medium text-slate-600">
         <button
           type="button"
@@ -98,6 +250,15 @@ export function Navbar({ currentPage, user, onNavigate, onLogout }: NavbarProps)
           }`}
         >
           Home
+        </button>
+        <button
+          type="button"
+          onClick={() => onNavigate('about')}
+          className={`whitespace-nowrap shrink-0 py-1 ${
+            currentPage === 'about' ? 'text-blue-700 font-semibold' : ''
+          }`}
+        >
+          About Us
         </button>
         <button
           type="button"

@@ -74,3 +74,12 @@ export interface Booking {
   status: BookingStatus;
   created_at: string;
 }
+
+export interface Notification {
+  id: number;
+  user_id: number;
+  booking_id: number | null;
+  message: string;
+  is_read: number;
+  created_at: string;
+}

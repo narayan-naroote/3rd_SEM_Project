@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from 'react';
-import { Clock, Search, Star, X } from 'lucide-react';
+import { Clock, Heart, Star, X } from 'lucide-react';
 import { apiRequest } from '../utils/api';
 import {
   formatOperatingHours,
@@ -15,29 +15,52 @@ import {
   type Business,
 } from '../types/marketplace';
 import { BusinessDetailModal } from './BusinessDetailModal';
+import { SearchAutocomplete } from './SearchAutocomplete';
 
 interface CustomerPortalProps {
   user: AuthUser | null;
   token: string | null;
+  favoriteIds: number[];
+  onToggleFavorite: (businessId: number) => void;
+  initialSearch?: string;
+  initialCategory?: string;
+  initialShopId?: number | null;
+  onClearInitialShopId?: () => void;
   onRequireCustomerAuth: () => void;
+  onBookingSubmitted?: (businessName: string) => void;
 }
 
 /**
  * Customer Portal:
- * - Prominent search bar & filters querying GET /api/businesses?search=...&category=...&openNow=...
- * - Displays shop banner pictures, circular owner avatars, ratings, and live IST Open/Closed badges
+ * - Prominent SearchAutocomplete bar & filters querying GET /api/businesses?search=...&category=...&openNow=...
+ * - Displays shop banner pictures, circular owner avatars, ratings, favorite heart toggle, and live IST Open/Closed badges
  * - Opens details modal with booking form & customer reviews
  * - "My Requests" tab displaying Pending / Accepted / Completed statuses
  */
 export function CustomerPortal({
   user,
   token,
+  favoriteIds,
+  onToggleFavorite,
+  initialSearch = '',
+  initialCategory = 'All',
+  initialShopId = null,
+  onClearInitialShopId,
   onRequireCustomerAuth,
+  onBookingSubmitted,
 }: CustomerPortalProps) {
   const [activeTab, setActiveTab] = useState<'browse' | 'requests'>('browse');
-  const [searchQuery, setSearchQuery] = useState('');
-  const [selectedCategory, setSelectedCategory] = useState('All');
+  const [searchQuery, setSearchQuery] = useState(initialSearch);
+  const [selectedCategory, setSelectedCategory] = useState(initialCategory || 'All');
   const [openNowOnly, setOpenNowOnly] = useState(false);
+  const [favoritesOnly, setFavoritesOnly] = useState(false);
+
+  // Sync incoming search or category when navigated from the Home page Hero search bar
+  useEffect(() => {
+    setSearchQuery(initialSearch);
+    setSelectedCategory(initialCategory || 'All');
+    setActiveTab('browse');
+  }, [initialSearch, initialCategory]);
 
   const [businesses, setBusinesses] = useState<Business[]>([]);
   const [loadingBusinesses, setLoadingBusinesses] = useState(true);
@@ -59,6 +82,32 @@ export function CustomerPortal({
   }, []);
 
   const istClock = getCurrentIstTime(nowTick).formattedTime;
+
+  const openShopById = useCallback(
+    async (shopId: number) => {
+      const existing = businesses.find((b) => b.id === shopId);
+      if (existing) {
+        setSelectedBusiness(existing);
+        return;
+      }
+      try {
+        const res = await apiRequest<{ business: Business }>(`/api/businesses/${shopId}`);
+        setSelectedBusiness(res.business);
+      } catch {
+        // Ignore if shop was deleted
+      }
+    },
+    [businesses]
+  );
+
+  // Open a specific shop modal when navigated directly from Home shop card or autocomplete
+  useEffect(() => {
+    if (initialShopId) {
+      setActiveTab('browse');
+      openShopById(initialShopId);
+      onClearInitialShopId?.();
+    }
+  }, [initialShopId, openShopById, onClearInitialShopId]);
 
   const fetchBusinesses = useCallback(async () => {
     setLoadingBusinesses(true);
@@ -133,10 +182,15 @@ export function CustomerPortal({
     setSearchQuery('');
     setSelectedCategory('All');
     setOpenNowOnly(false);
+    setFavoritesOnly(false);
   }
 
+  const visibleBusinesses = favoritesOnly
+    ? businesses.filter((b) => favoriteIds.includes(b.id))
+    : businesses;
+
   const hasActiveFilters = Boolean(
-    searchQuery.trim() || selectedCategory !== 'All' || openNowOnly
+    searchQuery.trim() || selectedCategory !== 'All' || openNowOnly || favoritesOnly
   );
 
   function getStatusBadgeClasses(status: Booking['status']): string {
@@ -200,21 +254,21 @@ export function CustomerPortal({
       {/* TAB 1: Browse Local Businesses */}
       {activeTab === 'browse' && (
         <section className="space-y-6">
-          {/* Prominent Responsive Search Bar & Filters */}
+          {/* Prominent Responsive Search Bar with Live Autocomplete & Filters */}
           <div className="bg-white border border-slate-200 rounded-xl p-4 shadow-sm space-y-3">
             <div className="grid grid-cols-1 md:grid-cols-12 gap-3 items-center">
-              <div className="md:col-span-5 relative">
-                <Search
-                  className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none"
-                  aria-hidden="true"
-                />
-                <input
-                  type="search"
+              <div className="md:col-span-4">
+                <SearchAutocomplete
                   value={searchQuery}
-                  onChange={(e) => setSearchQuery(e.target.value)}
+                  onChange={setSearchQuery}
+                  onSubmitSearch={(q) => setSearchQuery(q)}
+                  onSelectCategory={(category) => {
+                    setSelectedCategory(category);
+                    setSearchQuery('');
+                  }}
+                  onSelectShop={(shopId) => openShopById(shopId)}
                   placeholder="Search shop name, category, service, or area..."
-                  aria-label="Search businesses"
-                  className="w-full pl-10 pr-4 py-2.5 text-sm bg-slate-50 border border-slate-300 rounded-lg focus:bg-white focus:outline-none focus:ring-2 focus:ring-blue-600 focus:border-blue-600"
+                  inputClassName="w-full pl-10 pr-4 py-2.5 text-sm bg-slate-50 border border-slate-300 rounded-lg focus:bg-white focus:outline-none focus:ring-2 focus:ring-blue-600 focus:border-blue-600"
                 />
               </div>
 
@@ -239,7 +293,7 @@ export function CustomerPortal({
                   type="button"
                   aria-pressed={openNowOnly}
                   onClick={() => setOpenNowOnly((prev) => !prev)}
-                  className={`w-full px-3.5 py-2.5 text-sm font-semibold rounded-lg border transition-colors whitespace-nowrap shrink-0 ${
+                  className={`w-full px-3 py-2.5 text-sm font-semibold rounded-lg border transition-colors whitespace-nowrap shrink-0 ${
                     openNowOnly
                       ? 'bg-emerald-600 text-white border-emerald-600'
                       : 'bg-white text-slate-700 border-slate-300 hover:bg-slate-50'
@@ -252,12 +306,33 @@ export function CustomerPortal({
               <div className="md:col-span-2">
                 <button
                   type="button"
+                  aria-pressed={favoritesOnly}
+                  onClick={() => setFavoritesOnly((prev) => !prev)}
+                  className={`w-full inline-flex items-center justify-center gap-1.5 px-3 py-2.5 text-sm font-semibold rounded-lg border transition-colors whitespace-nowrap shrink-0 ${
+                    favoritesOnly
+                      ? 'bg-red-600 text-white border-red-600'
+                      : 'bg-white text-slate-700 border-slate-300 hover:bg-slate-50'
+                  }`}
+                >
+                  <Heart
+                    className={`w-3.5 h-3.5 ${favoritesOnly ? 'fill-white' : 'text-red-500'}`}
+                    aria-hidden="true"
+                  />
+                  <span>Favorites</span>
+                </button>
+              </div>
+
+              <div className="md:col-span-1">
+                <button
+                  type="button"
                   disabled={!hasActiveFilters}
                   onClick={clearFilters}
-                  className="w-full inline-flex items-center justify-center gap-1.5 px-3.5 py-2.5 text-sm font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 disabled:opacity-45 disabled:hover:bg-slate-100 rounded-lg transition-colors whitespace-nowrap shrink-0"
+                  aria-label="Clear filters"
+                  title="Clear filters"
+                  className="w-full inline-flex items-center justify-center gap-1 px-2.5 py-2.5 text-sm font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 disabled:opacity-45 disabled:hover:bg-slate-100 rounded-lg transition-colors whitespace-nowrap shrink-0"
                 >
                   <X className="w-4 h-4" aria-hidden="true" />
-                  <span>Clear Filters</span>
+                  <span className="md:hidden">Clear Filters</span>
                 </button>
               </div>
             </div>
@@ -266,8 +341,10 @@ export function CustomerPortal({
           {/* Results Summary */}
           {!loadingBusinesses && !businessError && (
             <p className="text-xs text-slate-500 tabular-nums">
-              Showing {businesses.length} local {businesses.length === 1 ? 'business' : 'businesses'}
+              Showing {visibleBusinesses.length} local{' '}
+              {visibleBusinesses.length === 1 ? 'business' : 'businesses'}
               {openNowOnly ? ' open right now in IST' : ''}
+              {favoritesOnly ? ' from your favorites' : ''}
             </p>
           )}
 
@@ -296,11 +373,13 @@ export function CustomerPortal({
                 </div>
               ))}
             </div>
-          ) : businesses.length === 0 ? (
+          ) : visibleBusinesses.length === 0 ? (
             <div className="bg-white border border-slate-200 rounded-xl p-10 text-center space-y-3">
               <p className="text-base font-semibold text-slate-900">No matching businesses found</p>
               <p className="text-sm text-slate-600">
-                {openNowOnly
+                {favoritesOnly
+                  ? 'You have not saved any matching shops to your favorites yet. Tap the Heart icon on any shop card.'
+                  : openNowOnly
                   ? 'No listed shops matching your search are currently open in IST. Try clearing filters.'
                   : 'Try adjusting your search keyword or selecting All Categories.'}
               </p>
@@ -316,9 +395,10 @@ export function CustomerPortal({
             </div>
           ) : (
             <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6">
-              {businesses.map((business) => {
+              {visibleBusinesses.map((business) => {
                 const isOpen = isBusinessOpenInIst(business.open_time, business.close_time, nowTick);
                 const hoursLabel = formatOperatingHours(business.open_time, business.close_time);
+                const isFavorited = favoriteIds.includes(business.id);
 
                 return (
                   <article
@@ -326,7 +406,7 @@ export function CustomerPortal({
                     className="bg-white border border-slate-200 rounded-xl shadow-sm hover:border-slate-300 transition-colors overflow-hidden flex flex-col justify-between"
                   >
                     <div>
-                      {/* Shop Banner Image */}
+                      {/* Shop Banner Image + Heart Toggle */}
                       <div className="relative h-44 bg-slate-100 border-b border-slate-100 overflow-hidden">
                         <img
                           src={business.shop_image || DEFAULT_SHOP_IMAGE}
@@ -339,6 +419,27 @@ export function CustomerPortal({
                           }}
                           className="w-full h-full object-cover"
                         />
+
+                        <button
+                          type="button"
+                          onClick={() => onToggleFavorite(business.id)}
+                          aria-label={
+                            isFavorited
+                              ? `Remove ${business.name} from favorites`
+                              : `Save ${business.name} to favorites`
+                          }
+                          aria-pressed={isFavorited}
+                          className="absolute top-3 right-3 w-9 h-9 rounded-full bg-white/95 hover:bg-white border border-slate-200 shadow-sm flex items-center justify-center transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600"
+                        >
+                          <Heart
+                            className={`w-4 h-4 ${
+                              isFavorited
+                                ? 'fill-red-500 text-red-500'
+                                : 'text-slate-600 hover:text-red-500'
+                            }`}
+                            aria-hidden="true"
+                          />
+                        </button>
                       </div>
 
                       <div className="p-5 space-y-2.5">
@@ -358,22 +459,20 @@ export function CustomerPortal({
                           </span>
                         </div>
 
-                        {/* Unboxed Metadata Line with Rating */}
+                        {/* Metadata Line with Category, Area & Rating */}
                         <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs font-medium text-slate-500">
-                          <span>{business.category}</span>
-                          <span aria-hidden="true">·</span>
+                          <span className="inline-flex items-center px-2 py-0.5 rounded bg-blue-50 text-blue-700 font-semibold border border-blue-100">
+                            {business.category}
+                          </span>
                           <span>{business.area}</span>
                           {business.review_count > 0 && business.average_rating !== null && (
-                            <>
-                              <span aria-hidden="true">·</span>
-                              <span className="inline-flex items-center gap-1 text-slate-800 font-semibold tabular-nums">
-                                <Star
-                                  className="w-3.5 h-3.5 fill-amber-400 text-amber-500"
-                                  aria-hidden="true"
-                                />
-                                {business.average_rating.toFixed(1)} ({business.review_count})
-                              </span>
-                            </>
+                            <span className="inline-flex items-center gap-1 text-slate-800 font-semibold tabular-nums">
+                              <Star
+                                className="w-3.5 h-3.5 fill-amber-400 text-amber-500"
+                                aria-hidden="true"
+                              />
+                              {business.average_rating.toFixed(1)} ({business.review_count})
+                            </span>
                           )}
                         </div>
 
@@ -420,7 +519,7 @@ export function CustomerPortal({
                         onClick={() => setSelectedBusiness(business)}
                         className="w-full py-2 px-4 text-sm font-semibold text-blue-700 bg-blue-50 hover:bg-blue-100 rounded-lg transition-colors"
                       >
-                        View Details &amp; Book Slot
+                        View &amp; Book
                       </button>
                     </div>
                   </article>
@@ -537,6 +636,7 @@ export function CustomerPortal({
           }}
           onBookingCreated={(newBooking) => {
             setBookings((prev) => [newBooking, ...prev]);
+            onBookingSubmitted?.(newBooking.business_name || selectedBusiness.name);
           }}
           onReviewAdded={(avg, count) =>
             handleReviewUpdated(selectedBusiness.id, avg, count)

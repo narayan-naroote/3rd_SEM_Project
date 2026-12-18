@@ -16,6 +16,7 @@ interface OwnerPortalProps {
   user: AuthUser | null;
   token: string | null;
   onRequireOwnerAuth: () => void;
+  onStatusUpdated?: (status: BookingStatus, customerName: string) => void;
 }
 
 interface BusinessFormState {
@@ -44,7 +45,12 @@ const INITIAL_FORM_STATE: BusinessFormState = {
  * - Update operating hours (open_time / close_time) anytime with live IST Open/Closed calculation
  * - Delete listings and accept/complete incoming customer booking requests
  */
-export function OwnerPortal({ user, token, onRequireOwnerAuth }: OwnerPortalProps) {
+export function OwnerPortal({
+  user,
+  token,
+  onRequireOwnerAuth,
+  onStatusUpdated,
+}: OwnerPortalProps) {
   const [businesses, setBusinesses] = useState<Business[]>([]);
   const [bookings, setBookings] = useState<Booking[]>([]);
   const [loading, setLoading] = useState(false);
@@ -242,6 +248,7 @@ export function OwnerPortal({ user, token, onRequireOwnerAuth }: OwnerPortalProp
       setBookings((prev) =>
         prev.map((item) => (item.id === bookingId ? res.booking : item))
       );
+      onStatusUpdated?.(status, res.booking.customer_name);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to update booking status.');
     } finally {
@@ -780,18 +787,18 @@ export function OwnerPortal({ user, token, onRequireOwnerAuth }: OwnerPortalProp
                       type="button"
                       disabled={updatingBookingId === booking.id}
                       onClick={() => handleUpdateBookingStatus(booking.id, 'Accepted')}
-                      className="px-3.5 py-2 text-xs font-semibold text-white bg-blue-700 hover:bg-blue-800 disabled:opacity-60 rounded-lg transition-colors whitespace-nowrap"
+                      className="px-3.5 py-2 text-xs font-semibold text-white bg-emerald-600 hover:bg-emerald-700 disabled:opacity-60 rounded-lg transition-colors whitespace-nowrap"
                     >
                       Accept Request
                     </button>
                   )}
 
-                  {booking.status !== 'Completed' && (
+                  {booking.status === 'Accepted' && (
                     <button
                       type="button"
                       disabled={updatingBookingId === booking.id}
                       onClick={() => handleUpdateBookingStatus(booking.id, 'Completed')}
-                      className="px-3.5 py-2 text-xs font-semibold text-emerald-800 bg-emerald-50 hover:bg-emerald-100 border border-emerald-200 disabled:opacity-60 rounded-lg transition-colors whitespace-nowrap"
+                      className="px-3.5 py-2 text-xs font-semibold text-white bg-blue-700 hover:bg-blue-800 disabled:opacity-60 rounded-lg transition-colors whitespace-nowrap"
                     >
                       Mark Completed
                     </button>

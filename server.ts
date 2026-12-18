@@ -14,6 +14,7 @@ import {
   verifyPassword,
   type AuthenticatedRequest,
 } from './server/auth.ts';
+import { sendBookingCreatedEmail, sendBookingStatusEmail } from './server/email.ts';
 import { isBusinessOpenInIst } from './src/utils/timeIst.ts';
 import {
   DEFAULT_OWNER_AVATAR,
@@ -300,6 +301,54 @@ async function startServer() {
       res.json({ businesses });
     }
   );
+
+  /**
+   * GET /api/businesses/suggest?q=<query>
+   * Lightweight autocomplete endpoint returning matching categories and top 8 shops.
+   */
+  app.get('/api/businesses/suggest', (req, res) => {
+    const q = typeof req.query.q === 'string' ? req.query.q.trim() : '';
+    if (q.length === 0) {
+      res.json({ categories: [], shops: [] });
+      return;
+    }
+
+    const pattern = `%${q.toLowerCase()}%`;
+
+    const categoryRows = db
+      .prepare(
+        `SELECT DISTINCT category
+         FROM businesses
+         WHERE LOWER(category) LIKE ?
+         ORDER BY category ASC
+         LIMIT 4`
+      )
+      .all(pattern) as Array<{ category: string }>;
+
+    const shops = db
+      .prepare(
+        `SELECT id, name, category, area, open_time, close_time
+         FROM businesses
+         WHERE LOWER(name) LIKE ?
+            OR LOWER(category) LIKE ?
+            OR LOWER(description) LIKE ?
+            OR LOWER(area) LIKE ?
+         ORDER BY
+           CASE
+             WHEN LOWER(name) LIKE ? THEN 0
+             WHEN LOWER(category) LIKE ? THEN 1
+             ELSE 2
+           END,
+           name ASC
+         LIMIT 8`
+      )
+      .all(pattern, pattern, pattern, pattern, `${q.toLowerCase()}%`, `${q.toLowerCase()}%`);
+
+    res.json({
+      categories: categoryRows.map((r) => r.category),
+      shops,
+    });
+  });
 
   /**
    * GET /api/businesses/:id
@@ -666,8 +715,8 @@ async function startServer() {
       }
 
       const business = db
-        .prepare('SELECT id FROM businesses WHERE id = ?')
-        .get(businessId) as { id: number } | undefined;
+        .prepare('SELECT id, name, owner_id FROM businesses WHERE id = ?')
+        .get(businessId) as { id: number; name: string; owner_id: number } | undefined;
 
       if (!business) {
         res.status(404).json({ error: 'Selected business does not exist.' });
@@ -708,6 +757,31 @@ async function startServer() {
           createdAt
         );
 
+      const newBookingId = Number(result.lastInsertRowid);
+
+      // Automatically notify the shop owner in SQLite
+      const ownerNotificationMessage = `You have a new service request from ${customer_name.trim()} for ${business.name}.`;
+      db.prepare(
+        `INSERT INTO notifications (user_id, booking_id, message, is_read, created_at)
+         VALUES (?, ?, ?, 0, ?)`
+      ).run(business.owner_id, newBookingId, ownerNotificationMessage, createdAt);
+
+      // Optional non-blocking Nodemailer email alert to the shop owner
+      const ownerRow = db
+        .prepare('SELECT name, email FROM users WHERE id = ?')
+        .get(business.owner_id) as { name: string; email: string } | undefined;
+      if (ownerRow) {
+        void sendBookingCreatedEmail({
+          ownerEmail: ownerRow.email,
+          ownerName: ownerRow.name,
+          businessName: business.name,
+          customerName: customer_name.trim(),
+          customerPhone: phone.trim(),
+          preferredDate: preferred_date.trim(),
+          message: message.trim(),
+        });
+      }
+
       const booking = db
         .prepare(
           `SELECT bk.*, b.name AS business_name, b.category AS business_category,
@@ -716,7 +790,7 @@ async function startServer() {
            JOIN businesses b ON bk.business_id = b.id
            WHERE bk.id = ?`
         )
-        .get(Number(result.lastInsertRowid));
+        .get(newBookingId);
 
       res.status(201).json({ booking });
     }
@@ -807,12 +881,20 @@ async function startServer() {
 
       const bookingRow = db
         .prepare(
-          `SELECT bk.id, b.owner_id
+          `SELECT bk.id, bk.customer_id, bk.preferred_date, b.owner_id, b.name AS business_name
            FROM bookings bk
            JOIN businesses b ON bk.business_id = b.id
            WHERE bk.id = ?`
         )
-        .get(bookingId) as { id: number; owner_id: number } | undefined;
+        .get(bookingId) as
+        | {
+            id: number;
+            customer_id: number;
+            preferred_date: string;
+            owner_id: number;
+            business_name: string;
+          }
+        | undefined;
 
       if (!bookingRow) {
         res.status(404).json({ error: 'Booking request not found.' });
@@ -824,6 +906,34 @@ async function startServer() {
       }
 
       db.prepare('UPDATE bookings SET status = ? WHERE id = ?').run(status, bookingId);
+
+      // Automatically notify the customer when the owner accepts or completes the request
+      const nowIso = new Date().toISOString();
+      if (status === 'Accepted' || status === 'Completed') {
+        const customerMsg =
+          status === 'Accepted'
+            ? `Good news! ${bookingRow.business_name} accepted your service request for ${bookingRow.preferred_date}.`
+            : `Your service request with ${bookingRow.business_name} has been marked as Completed.`;
+
+        db.prepare(
+          `INSERT INTO notifications (user_id, booking_id, message, is_read, created_at)
+           VALUES (?, ?, ?, 0, ?)`
+        ).run(bookingRow.customer_id, bookingId, customerMsg, nowIso);
+
+        // Optional non-blocking Nodemailer email alert to the customer
+        const customerRow = db
+          .prepare('SELECT name, email FROM users WHERE id = ?')
+          .get(bookingRow.customer_id) as { name: string; email: string } | undefined;
+        if (customerRow) {
+          void sendBookingStatusEmail({
+            customerEmail: customerRow.email,
+            customerName: customerRow.name,
+            businessName: bookingRow.business_name,
+            preferredDate: bookingRow.preferred_date,
+            status,
+          });
+        }
+      }
 
       const updated = db
         .prepare(
@@ -840,7 +950,154 @@ async function startServer() {
   );
 
   // =========================================================================
-  // 5. VITE DEV MIDDLEWARE / PRODUCTION STATIC HOSTING
+  // 5. TWO-WAY NOTIFICATIONS ROUTES
+  // =========================================================================
+
+  /**
+   * GET /api/notifications/:userId
+   * Fetches all notifications for the logged-in user (newest first) along with unread count.
+   */
+  app.get('/api/notifications/:userId', requireAuth, (req: AuthenticatedRequest, res) => {
+    const targetUserId = Number.parseInt(req.params.userId, 10);
+    if (!Number.isInteger(targetUserId) || targetUserId !== req.user!.id) {
+      res.status(403).json({ error: 'You can only view your own notifications.' });
+      return;
+    }
+
+    const notifications = db
+      .prepare(
+        `SELECT id, user_id, booking_id, message, is_read, created_at
+         FROM notifications
+         WHERE user_id = ?
+         ORDER BY id DESC`
+      )
+      .all(req.user!.id);
+
+    const unreadRow = db
+      .prepare('SELECT COUNT(*) AS unreadCount FROM notifications WHERE user_id = ? AND is_read = 0')
+      .get(req.user!.id) as { unreadCount: number } | undefined;
+
+    res.json({
+      notifications,
+      unreadCount: unreadRow?.unreadCount ?? 0,
+    });
+  });
+
+  /**
+   * PATCH /api/notifications/:id/read
+   * Marks a single notification owned by the logged-in user as read.
+   */
+  app.patch('/api/notifications/:id/read', requireAuth, (req: AuthenticatedRequest, res) => {
+    const notificationId = Number.parseInt(req.params.id, 10);
+    if (!Number.isInteger(notificationId) || notificationId <= 0) {
+      res.status(400).json({ error: 'Invalid notification ID.' });
+      return;
+    }
+
+    const row = db
+      .prepare('SELECT id, user_id FROM notifications WHERE id = ?')
+      .get(notificationId) as { id: number; user_id: number } | undefined;
+
+    if (!row) {
+      res.status(404).json({ error: 'Notification not found.' });
+      return;
+    }
+    if (row.user_id !== req.user!.id) {
+      res.status(403).json({ error: 'You can only update your own notifications.' });
+      return;
+    }
+
+    db.prepare('UPDATE notifications SET is_read = 1 WHERE id = ? AND user_id = ?').run(
+      notificationId,
+      req.user!.id
+    );
+
+    res.json({ updated: true, id: notificationId });
+  });
+
+  /**
+   * PATCH /api/notifications/user/:userId/read-all
+   * Marks all notifications for the logged-in user as read.
+   */
+  app.patch(
+    '/api/notifications/user/:userId/read-all',
+    requireAuth,
+    (req: AuthenticatedRequest, res) => {
+      const targetUserId = Number.parseInt(req.params.userId, 10);
+      if (!Number.isInteger(targetUserId) || targetUserId !== req.user!.id) {
+        res.status(403).json({ error: 'You can only update your own notifications.' });
+        return;
+      }
+
+      db.prepare('UPDATE notifications SET is_read = 1 WHERE user_id = ?').run(req.user!.id);
+      res.json({ updated: true });
+    }
+  );
+
+  // =========================================================================
+  // 6. FAVORITES (HEART BOOKMARK) ROUTES
+  // =========================================================================
+
+  /**
+   * GET /api/favorites
+   * Returns all favorited business IDs for the authenticated user.
+   */
+  app.get('/api/favorites', requireAuth, (req: AuthenticatedRequest, res) => {
+    const rows = db
+      .prepare('SELECT business_id FROM favorites WHERE user_id = ? ORDER BY id DESC')
+      .all(req.user!.id) as { business_id: number }[];
+
+    res.json({ favoriteIds: rows.map((row) => row.business_id) });
+  });
+
+  /**
+   * POST /api/favorites/:businessId
+   * Marks a business as a favorite for the authenticated user.
+   */
+  app.post('/api/favorites/:businessId', requireAuth, (req: AuthenticatedRequest, res) => {
+    const businessId = Number.parseInt(req.params.businessId, 10);
+    if (!Number.isInteger(businessId) || businessId <= 0) {
+      res.status(400).json({ error: 'Invalid business ID.' });
+      return;
+    }
+
+    const exists = db
+      .prepare('SELECT id FROM businesses WHERE id = ?')
+      .get(businessId) as { id: number } | undefined;
+    if (!exists) {
+      res.status(404).json({ error: 'Business not found.' });
+      return;
+    }
+
+    db.prepare('INSERT OR IGNORE INTO favorites (user_id, business_id) VALUES (?, ?)').run(
+      req.user!.id,
+      businessId
+    );
+
+    res.status(201).json({ favorited: true, businessId });
+  });
+
+  /**
+   * DELETE /api/favorites/:businessId
+   * Removes a business from the authenticated user's favorites.
+   */
+  app.delete('/api/favorites/:businessId', requireAuth, (req: AuthenticatedRequest, res) => {
+    const businessId = Number.parseInt(req.params.businessId, 10);
+    if (!Number.isInteger(businessId) || businessId <= 0) {
+      res.status(400).json({ error: 'Invalid business ID.' });
+      return;
+    }
+
+    db.prepare('DELETE FROM favorites WHERE user_id = ? AND business_id = ?').run(
+      req.user!.id,
+      businessId
+    );
+
+    res.json({ favorited: false, businessId });
+  });
+
+  // =========================================================================
+  // 7. VITE DEV MIDDLEWARE / PRODUCTION STATIC HOSTING
   // =========================================================================
   const distDir = path.resolve(process.cwd(), 'dist');
   const isProduction = process.env.NODE_ENV === 'production' && fs.existsSync(distDir);
@@ -859,11 +1116,11 @@ async function startServer() {
   }
 
   app.listen(PORT, '0.0.0.0', () => {
-    console.log(`Local Business Marketplace running at http://localhost:${PORT}`);
+    console.log(`Local Business Market Place running at http://localhost:${PORT}`);
   });
 }
 
 startServer().catch((err) => {
-  console.error('Failed to start Local Business Marketplace server:', err);
+  console.error('Failed to start Local Business Market Place server:', err);
   process.exit(1);
 });

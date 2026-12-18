@@ -1,6 +1,6 @@
-# Local Business Marketplace
+# Local Business Market Place
 
-A full-stack web application built for a 3rd-semester college project that connects neighborhood customers with local service providers across 15 categories, featuring persistent SQLite storage, image uploads with Multer, real-time Indian Standard Time (`Asia/Kolkata`) Open/Closed status, service bookings, and customer reviews.
+A full-stack web application built for a 3rd-semester college project that connects neighborhood customers with local service providers across 15 categories, featuring persistent SQLite storage, image uploads with Multer, real-time Indian Standard Time (`Asia/Kolkata`) Open/Closed status, favorites, two-way notifications, optional Nodemailer email alerts, service bookings, and customer reviews.
 
 ---
 
@@ -8,10 +8,11 @@ A full-stack web application built for a 3rd-semester college project that conne
 
 | Layer | Technology Used | Purpose |
 | :--- | :--- | :--- |
-| **Frontend** | React 19, TypeScript, Tailwind CSS, Lucide Icons | Responsive Customer & Owner portals with live image previews |
+| **Frontend** | React 19, TypeScript, Tailwind CSS, Lucide Icons | Responsive Home, About Us, Customer & Owner portals |
 | **Backend** | Node.js (v22+), Express.js | REST API server and static serving for `/uploads` |
-| **Database** | SQLite (`marketplace.db` via `node:sqlite`) | Persistent zero-config local database for users, shops, bookings & reviews |
+| **Database** | SQLite (`marketplace.db` via `node:sqlite`) | Persistent zero-config local database for users, shops, bookings, reviews, favorites & notifications |
 | **File Uploads** | `multer` | Multipart form-data image uploads saved locally in `/uploads` |
+| **Notifications** | In-App Bell + `nodemailer` | Two-way SQLite alerts with optional SMTP email notifications |
 | **Authentication** | Node.js `crypto` (`scrypt` + HMAC-SHA256) | Salted password hashing and Bearer token session verification |
 
 ---
@@ -102,6 +103,7 @@ You can register a new Customer or Business Owner account on the **Sign In / Cre
 | `POST` | `/api/auth/register` | Register a `customer` or `owner` | Public |
 | `POST` | `/api/auth/login` | Sign in and receive a Bearer token | Public |
 | `GET` | `/api/businesses` | Fetch businesses (`?search=&category=&openNow=`) | Public |
+| `GET` | `/api/businesses/suggest` | Live search autocomplete (`?q=`) returning categories & top 8 shops | Public |
 | `GET` | `/api/businesses/mine` | Fetch businesses owned by logged-in owner | Owner |
 | `GET` | `/api/businesses/:id` | Fetch single business details with rating | Public |
 | `POST` | `/api/businesses` | Create shop (`multipart/form-data` via Multer) | Owner |
@@ -109,7 +111,13 @@ You can register a new Customer or Business Owner account on the **Sign In / Cre
 | `DELETE` | `/api/businesses/:id` | Delete a business listing | Owner |
 | `GET` | `/api/businesses/:id/reviews` | Fetch customer reviews for a business | Public |
 | `POST` | `/api/businesses/:id/reviews` | Submit a star rating and review comment | Customer |
-| `POST` | `/api/bookings` | Submit a service booking request | Customer |
+| `POST` | `/api/bookings` | Submit a service booking request (notifies owner) | Customer |
 | `GET` | `/api/bookings/customer/:userId` | Get requests submitted by a customer | Customer |
 | `GET` | `/api/bookings/owner/:ownerId` | Get incoming requests for an owner | Owner |
-| `PATCH` | `/api/bookings/:id/status` | Update status (`Pending` / `Accepted` / `Completed`) | Owner |
+| `PATCH` | `/api/bookings/:id/status` | Update status (`Accepted` / `Completed`, notifies customer) | Owner |
+| `GET` | `/api/notifications/:userId` | Fetch notifications and unread count | Authenticated |
+| `PATCH` | `/api/notifications/:id/read` | Mark a single notification as read | Authenticated |
+| `PATCH` | `/api/notifications/user/:userId/read-all` | Mark all notifications as read | Authenticated |
+| `GET` | `/api/favorites` | Fetch saved favorite business IDs | Authenticated |
+| `POST` | `/api/favorites/:businessId` | Save a business to favorites | Authenticated |
+| `DELETE` | `/api/favorites/:businessId` | Remove a business from favorites | Authenticated |
