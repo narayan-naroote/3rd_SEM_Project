@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
-import { Bell, CheckCheck, LogOut, Store } from 'lucide-react';
+import { Bell, CheckCheck, Clock, LogOut, Store } from 'lucide-react';
+import { getCurrentIstTime } from '../utils/timeIst';
 import type { AuthUser, Notification } from '../types/marketplace';
 
 export type AppPage = 'landing' | 'about' | 'customer' | 'owner' | 'auth';
@@ -7,6 +8,7 @@ export type AppPage = 'landing' | 'about' | 'customer' | 'owner' | 'auth';
 interface NavbarProps {
   currentPage: AppPage;
   user: AuthUser | null;
+  nowTick: Date;
   notifications: Notification[];
   unreadCount: number;
   onNavigate: (page: AppPage) => void;
@@ -19,11 +21,12 @@ interface NavbarProps {
  * Sticky top navigation bar displaying:
  * - Store icon + exact brand title "Local Business Market Place" on the top-left
  * - Exact navigation order: Home | About Us | Customer Portal | Owner Portal
- * - [Notification Bell] + [Login / Sign Up or User Name + Logout]
+ * - Live IST clock (auto-refreshed every 60 seconds) + [Notification Bell] + [Login / Sign Up or User Name + Logout]
  */
 export function Navbar({
   currentPage,
   user,
+  nowTick,
   notifications,
   unreadCount,
   onNavigate,
@@ -31,6 +34,7 @@ export function Navbar({
   onMarkNotificationRead,
   onMarkAllNotificationsRead,
 }: NavbarProps) {
+  const istClock = getCurrentIstTime(nowTick).formattedTime;
   const [dropdownOpen, setDropdownOpen] = useState(false);
   const dropdownRef = useRef<HTMLDivElement>(null);
 
@@ -112,8 +116,17 @@ export function Navbar({
           </button>
         </nav>
 
-        {/* Right Controls: [Notification Bell] + [Login / Sign Up or User Name + Logout] */}
-        <div className="flex items-center gap-2.5 sm:gap-3 shrink-0">
+        {/* Right Controls: Live IST Clock + [Notification Bell] + [Login / Sign Up or User Name + Logout] */}
+        <div className="flex items-center gap-2 sm:gap-2.5 shrink-0">
+          <div
+            aria-label={`Current Indian Standard Time: ${istClock}`}
+            title="Live Indian Standard Time (Asia/Kolkata)"
+            className="hidden lg:inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-slate-100 border border-slate-200 text-xs font-mono font-semibold text-slate-700 tabular-nums whitespace-nowrap shrink-0"
+          >
+            <Clock className="w-3.5 h-3.5 text-blue-700 shrink-0" aria-hidden="true" />
+            <span>{istClock}</span>
+          </div>
+
           <div className="relative" ref={dropdownRef}>
             <button
               type="button"
@@ -240,44 +253,51 @@ export function Navbar({
         </div>
       </div>
 
-      {/* Compact mobile navigation row in exact order */}
-      <div className="md:hidden border-t border-slate-100 px-4 py-2 flex items-center gap-4 overflow-x-auto text-xs font-medium text-slate-600">
-        <button
-          type="button"
-          onClick={() => onNavigate('landing')}
-          className={`whitespace-nowrap shrink-0 py-1 ${
-            currentPage === 'landing' ? 'text-blue-700 font-semibold' : ''
-          }`}
-        >
-          Home
-        </button>
-        <button
-          type="button"
-          onClick={() => onNavigate('about')}
-          className={`whitespace-nowrap shrink-0 py-1 ${
-            currentPage === 'about' ? 'text-blue-700 font-semibold' : ''
-          }`}
-        >
-          About Us
-        </button>
-        <button
-          type="button"
-          onClick={() => onNavigate('customer')}
-          className={`whitespace-nowrap shrink-0 py-1 ${
-            currentPage === 'customer' ? 'text-blue-700 font-semibold' : ''
-          }`}
-        >
-          Customer Portal
-        </button>
-        <button
-          type="button"
-          onClick={() => onNavigate('owner')}
-          className={`whitespace-nowrap shrink-0 py-1 ${
-            currentPage === 'owner' ? 'text-blue-700 font-semibold' : ''
-          }`}
-        >
-          Owner Portal
-        </button>
+      {/* Compact mobile/tablet navigation & live IST clock row */}
+      <div className="lg:hidden border-t border-slate-100 px-4 py-2 flex items-center justify-between gap-4 overflow-x-auto text-xs font-medium text-slate-600">
+        <div className="md:hidden flex items-center gap-4">
+          <button
+            type="button"
+            onClick={() => onNavigate('landing')}
+            className={`whitespace-nowrap shrink-0 py-1 ${
+              currentPage === 'landing' ? 'text-blue-700 font-semibold' : ''
+            }`}
+          >
+            Home
+          </button>
+          <button
+            type="button"
+            onClick={() => onNavigate('about')}
+            className={`whitespace-nowrap shrink-0 py-1 ${
+              currentPage === 'about' ? 'text-blue-700 font-semibold' : ''
+            }`}
+          >
+            About Us
+          </button>
+          <button
+            type="button"
+            onClick={() => onNavigate('customer')}
+            className={`whitespace-nowrap shrink-0 py-1 ${
+              currentPage === 'customer' ? 'text-blue-700 font-semibold' : ''
+            }`}
+          >
+            Customer Portal
+          </button>
+          <button
+            type="button"
+            onClick={() => onNavigate('owner')}
+            className={`whitespace-nowrap shrink-0 py-1 ${
+              currentPage === 'owner' ? 'text-blue-700 font-semibold' : ''
+            }`}
+          >
+            Owner Portal
+          </button>
+        </div>
+
+        <div className="inline-flex items-center gap-1.5 font-mono font-semibold text-slate-700 tabular-nums whitespace-nowrap shrink-0 ml-auto">
+          <Clock className="w-3.5 h-3.5 text-blue-700 shrink-0" aria-hidden="true" />
+          <span>{istClock}</span>
+        </div>
       </div>
     </header>
   );

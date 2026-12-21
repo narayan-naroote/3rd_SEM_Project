@@ -17,13 +17,17 @@ import {
 import { sendBookingCreatedEmail, sendBookingStatusEmail } from './server/email.ts';
 import { isBusinessOpenInIst } from './src/utils/timeIst.ts';
 import {
-  DEFAULT_OWNER_AVATAR,
-  DEFAULT_SHOP_IMAGE,
+  pickFallbackOwnerAvatar,
+  pickFallbackShopImage,
+} from './src/data/mediaCatalog.ts';
+import {
   type AuthUser,
   type BookingStatus,
   type Business,
   type UserRole,
 } from './src/types/marketplace.ts';
+
+const DEFAULT_OWNER_AVATAR = '/src/assets/images/owner_avatar_default_1797527271024.jpg';
 
 dotenv.config();
 
@@ -100,7 +104,7 @@ function handleBusinessImageUpload(req: Request, res: Response, next: NextFuncti
 const BUSINESS_WITH_RATINGS_SELECT = `
   SELECT
     b.*,
-    u.name AS owner_name,
+    COALESCE(NULLIF(b.owner_display_name, ''), u.name) AS owner_name,
     ROUND(AVG(r.rating), 1) AS average_rating,
     COUNT(r.id) AS review_count
   FROM businesses b
@@ -419,12 +423,22 @@ async function startServer() {
       const uploadedShopFile = files?.shop_image?.[0];
       const uploadedOwnerFile = files?.owner_profile_image?.[0];
 
+      const existingMediaRows = db
+        .prepare('SELECT shop_image, owner_profile_image FROM businesses')
+        .all() as Array<{ shop_image: string; owner_profile_image: string }>;
+
       const shopImagePath = uploadedShopFile
         ? `/uploads/${uploadedShopFile.filename}`
-        : DEFAULT_SHOP_IMAGE;
+        : pickFallbackShopImage(
+            category.trim(),
+            existingMediaRows.map((r) => r.shop_image)
+          );
       const ownerAvatarPath = uploadedOwnerFile
         ? `/uploads/${uploadedOwnerFile.filename}`
-        : req.user!.profile_image || DEFAULT_OWNER_AVATAR;
+        : pickFallbackOwnerAvatar(
+            existingMediaRows.map((r) => r.owner_profile_image),
+            existingMediaRows.length
+          );
 
       // Sync owner's latest profile image to the users table if a new avatar was uploaded
       if (uploadedOwnerFile) {
@@ -438,8 +452,8 @@ async function startServer() {
       const result = db
         .prepare(
           `INSERT INTO businesses (
-            owner_id, name, category, area, phone, description, open_time, close_time, shop_image, owner_profile_image, created_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+            owner_id, name, category, area, phone, description, open_time, close_time, shop_image, owner_profile_image, owner_display_name, created_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
         )
         .run(
           req.user!.id,
@@ -452,6 +466,7 @@ async function startServer() {
           closeTime,
           shopImagePath,
           ownerAvatarPath,
+          req.user!.name,
           createdAt
         );
 

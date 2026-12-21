@@ -31,8 +31,10 @@ export interface AuthUser {
   profile_image?: string;
 }
 
+export type ShopId = string | number;
+
 export interface Business {
-  id: number;
+  id: ShopId;
   owner_id: number;
   owner_name?: string;
   name: string;
@@ -50,8 +52,8 @@ export interface Business {
 }
 
 export interface Review {
-  id: number;
-  business_id: number;
+  id: ShopId;
+  business_id: ShopId;
   customer_id: number;
   customer_name: string;
   rating: number;
@@ -60,8 +62,8 @@ export interface Review {
 }
 
 export interface Booking {
-  id: number;
-  business_id: number;
+  id: ShopId;
+  business_id: ShopId;
   business_name?: string;
   business_category?: string;
   business_area?: string;

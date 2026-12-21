@@ -1,20 +1,38 @@
 import { useCallback, useEffect, useState, type ChangeEvent, type FormEvent } from 'react';
 import { Clock, ImagePlus, Pencil, Plus, Star, Trash2, UserCircle2 } from 'lucide-react';
 import { apiRequest } from '../utils/api';
-import { formatOperatingHours, getCurrentIstTime, isBusinessOpenInIst } from '../utils/timeIst';
+import { pickFallbackOwnerAvatar, pickFallbackShopImage } from '../data/mediaCatalog';
+import {
+  loadBookingsFromStorage,
+  mergeBookings,
+  updateBookingStatusInStorage,
+} from '../utils/bookingStorage';
+import {
+  compressImageToDataUrl,
+  createShopId,
+  getShopById,
+  idsMatch,
+} from '../utils/shopStorage';
+import { getCurrentIstTime, getShopLiveStatus, getShopStatusSummary } from '../utils/timeIst';
 import {
   BUSINESS_CATEGORIES,
-  DEFAULT_OWNER_AVATAR,
-  DEFAULT_SHOP_IMAGE,
   type AuthUser,
   type Booking,
   type BookingStatus,
   type Business,
+  type ShopId,
 } from '../types/marketplace';
+import { OwnerAvatar } from './OwnerAvatar';
+import { ShopImage } from './ShopImage';
 
 interface OwnerPortalProps {
   user: AuthUser | null;
   token: string | null;
+  allShops: Business[];
+  nowTick: Date;
+  onShopCreated: (shop: Business) => void;
+  onShopUpdated: (shop: Business) => void;
+  onShopDeleted: (shopId: ShopId) => void;
   onRequireOwnerAuth: () => void;
   onStatusUpdated?: (status: BookingStatus, customerName: string) => void;
 }
@@ -48,38 +66,46 @@ const INITIAL_FORM_STATE: BusinessFormState = {
 export function OwnerPortal({
   user,
   token,
+  allShops,
+  nowTick,
+  onShopCreated,
+  onShopUpdated,
+  onShopDeleted,
   onRequireOwnerAuth,
   onStatusUpdated,
 }: OwnerPortalProps) {
-  const [businesses, setBusinesses] = useState<Business[]>([]);
   const [bookings, setBookings] = useState<Booking[]>([]);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   const [showForm, setShowForm] = useState(false);
-  const [editingBusinessId, setEditingBusinessId] = useState<number | null>(null);
+  const [editingBusinessId, setEditingBusinessId] = useState<ShopId | null>(null);
   const [formState, setFormState] = useState<BusinessFormState>(INITIAL_FORM_STATE);
 
   // Image upload & preview states
   const [shopImageFile, setShopImageFile] = useState<File | null>(null);
-  const [shopImagePreview, setShopImagePreview] = useState<string>(DEFAULT_SHOP_IMAGE);
+  const [shopImagePreview, setShopImagePreview] = useState<string>(() =>
+    pickFallbackShopImage(INITIAL_FORM_STATE.category, allShops.map((s) => s.shop_image))
+  );
   const [ownerAvatarFile, setOwnerAvatarFile] = useState<File | null>(null);
-  const [ownerAvatarPreview, setOwnerAvatarPreview] = useState<string>(
-    user?.profile_image || DEFAULT_OWNER_AVATAR
+  const [ownerAvatarPreview, setOwnerAvatarPreview] = useState<string>(() =>
+    pickFallbackOwnerAvatar(allShops.map((s) => s.owner_profile_image), allShops.length)
   );
 
   const [saving, setSaving] = useState(false);
-  const [confirmDeleteId, setConfirmDeleteId] = useState<number | null>(null);
-  const [updatingBookingId, setUpdatingBookingId] = useState<number | null>(null);
-  const [nowTick, setNowTick] = useState(() => new Date());
+  const [confirmDeleteId, setConfirmDeleteId] = useState<ShopId | null>(null);
+  const [updatingBookingId, setUpdatingBookingId] = useState<ShopId | null>(null);
 
   const isOwnerAuthenticated = Boolean(user && user.role === 'owner' && token);
 
-  // Recalculate IST Open/Closed status every 60 seconds
-  useEffect(() => {
-    const timer = window.setInterval(() => setNowTick(new Date()), 60_000);
-    return () => window.clearInterval(timer);
-  }, []);
+  // Derive the owner's businesses directly from the persistent shared shops list
+  const businesses = user
+    ? allShops.filter(
+        (biz) =>
+          biz.owner_id === user.id ||
+          (biz.owner_name && biz.owner_name.toLowerCase() === user.name.toLowerCase())
+      )
+    : [];
 
   // Revoke object URLs created for image previews on unmount/change
   useEffect(() => {
@@ -94,37 +120,57 @@ export function OwnerPortal({
     };
   }, [ownerAvatarPreview]);
 
-  const loadOwnerDashboard = useCallback(async () => {
+  const loadOwnerBookings = useCallback(async () => {
     if (!user || user.role !== 'owner' || !token) return;
     setLoading(true);
     setError(null);
+    const ownedShopIds = new Set(
+      allShops
+        .filter(
+          (biz) =>
+            String(biz.owner_id) === String(user.id) ||
+            (biz.owner_name && biz.owner_name.toLowerCase() === user.name.toLowerCase())
+        )
+        .map((biz) => String(biz.id))
+    );
+    const localMatchingBookings = loadBookingsFromStorage().filter((bk) =>
+      ownedShopIds.has(String(bk.business_id))
+    );
+
     try {
-      const [bizRes, bookingRes] = await Promise.all([
-        apiRequest<{ businesses: Business[] }>('/api/businesses/mine', { token }),
-        apiRequest<{ bookings: Booking[] }>(`/api/bookings/owner/${user.id}`, { token }),
-      ]);
-      setBusinesses(bizRes.businesses);
-      setBookings(bookingRes.bookings);
+      const bookingRes = await apiRequest<{ bookings: Booking[] }>(
+        `/api/bookings/owner/${user.id}`,
+        { token }
+      );
+      setBookings(mergeBookings(bookingRes.bookings, localMatchingBookings));
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to load Owner Dashboard.');
+      if (localMatchingBookings.length > 0) {
+        setBookings(localMatchingBookings);
+      } else {
+        setError(err instanceof Error ? err.message : 'Failed to load incoming requests.');
+      }
     } finally {
       setLoading(false);
     }
-  }, [user, token]);
+  }, [user, token, allShops]);
 
   useEffect(() => {
     if (isOwnerAuthenticated) {
-      loadOwnerDashboard();
+      loadOwnerBookings();
     }
-  }, [isOwnerAuthenticated, loadOwnerDashboard]);
+  }, [isOwnerAuthenticated, loadOwnerBookings]);
 
   function openAddForm() {
     setEditingBusinessId(null);
     setFormState(INITIAL_FORM_STATE);
     setShopImageFile(null);
-    setShopImagePreview(DEFAULT_SHOP_IMAGE);
+    setShopImagePreview(
+      pickFallbackShopImage(INITIAL_FORM_STATE.category, allShops.map((s) => s.shop_image))
+    );
     setOwnerAvatarFile(null);
-    setOwnerAvatarPreview(user?.profile_image || DEFAULT_OWNER_AVATAR);
+    setOwnerAvatarPreview(
+      pickFallbackOwnerAvatar(allShops.map((s) => s.owner_profile_image), allShops.length)
+    );
     setShowForm(true);
     setError(null);
   }
@@ -141,9 +187,14 @@ export function OwnerPortal({
       close_time: business.close_time,
     });
     setShopImageFile(null);
-    setShopImagePreview(business.shop_image || DEFAULT_SHOP_IMAGE);
+    setShopImagePreview(
+      business.shop_image || pickFallbackShopImage(business.category, allShops.map((s) => s.shop_image))
+    );
     setOwnerAvatarFile(null);
-    setOwnerAvatarPreview(business.owner_profile_image || DEFAULT_OWNER_AVATAR);
+    setOwnerAvatarPreview(
+      business.owner_profile_image ||
+        pickFallbackOwnerAvatar(allShops.map((s) => s.owner_profile_image), allShops.length)
+    );
     setShowForm(true);
     setError(null);
   }
@@ -164,12 +215,18 @@ export function OwnerPortal({
 
   async function handleFormSubmit(event: FormEvent) {
     event.preventDefault();
-    if (!token) return;
+    if (!token || !user) return;
 
     setSaving(true);
     setError(null);
 
     try {
+      // Compress uploaded images to compact Base64 data URLs for safe localStorage persistence
+      const [compressedShopImage, compressedOwnerAvatar] = await Promise.all([
+        shopImageFile ? compressImageToDataUrl(shopImageFile, 640, 0.72) : Promise.resolve(null),
+        ownerAvatarFile ? compressImageToDataUrl(ownerAvatarFile, 240, 0.75) : Promise.resolve(null),
+      ]);
+
       const formData = new FormData();
       formData.append('name', formState.name);
       formData.append('category', formState.category);
@@ -187,24 +244,101 @@ export function OwnerPortal({
       }
 
       if (editingBusinessId !== null) {
-        const res = await apiRequest<{ business: Business }>(
-          `/api/businesses/${editingBusinessId}`,
-          {
-            method: 'PUT',
+        const existingLocal = getShopById(editingBusinessId, allShops);
+        let savedShop: Business;
+
+        try {
+          const res = await apiRequest<{ business: Business }>(
+            `/api/businesses/${encodeURIComponent(String(editingBusinessId))}`,
+            {
+              method: 'PUT',
+              token,
+              body: formData,
+            }
+          );
+          savedShop = {
+            ...res.business,
+            shop_image:
+              compressedShopImage ??
+              res.business.shop_image ??
+              pickFallbackShopImage(formState.category, allShops.map((s) => s.shop_image)),
+            owner_profile_image:
+              compressedOwnerAvatar ??
+              res.business.owner_profile_image ??
+              pickFallbackOwnerAvatar(allShops.map((s) => s.owner_profile_image), allShops.length),
+          };
+        } catch (apiErr) {
+          // If backend DB reset and lost a locally saved shop, still persist edits in localStorage
+          if (existingLocal) {
+            savedShop = {
+              ...existingLocal,
+              name: formState.name.trim(),
+              category: formState.category.trim(),
+              area: formState.area.trim(),
+              phone: formState.phone.trim(),
+              description: formState.description.trim(),
+              open_time: formState.open_time.trim(),
+              close_time: formState.close_time.trim(),
+              shop_image:
+                compressedShopImage ??
+                existingLocal.shop_image ??
+                pickFallbackShopImage(formState.category, allShops.map((s) => s.shop_image)),
+              owner_profile_image:
+                compressedOwnerAvatar ??
+                existingLocal.owner_profile_image ??
+                pickFallbackOwnerAvatar(allShops.map((s) => s.owner_profile_image), allShops.length),
+            };
+          } else {
+            throw apiErr;
+          }
+        }
+
+        onShopUpdated(savedShop);
+      } else {
+        const dynamicShopFallback = pickFallbackShopImage(
+          formState.category,
+          allShops.map((s) => s.shop_image)
+        );
+        const dynamicOwnerFallback = pickFallbackOwnerAvatar(
+          allShops.map((s) => s.owner_profile_image),
+          allShops.length
+        );
+        let createdShop: Business;
+
+        try {
+          const res = await apiRequest<{ business: Business }>('/api/businesses', {
+            method: 'POST',
             token,
             body: formData,
-          }
-        );
-        setBusinesses((prev) =>
-          prev.map((item) => (item.id === editingBusinessId ? res.business : item))
-        );
-      } else {
-        const res = await apiRequest<{ business: Business }>('/api/businesses', {
-          method: 'POST',
-          token,
-          body: formData,
-        });
-        setBusinesses((prev) => [res.business, ...prev]);
+          });
+          createdShop = {
+            ...res.business,
+            shop_image: compressedShopImage ?? res.business.shop_image ?? dynamicShopFallback,
+            owner_profile_image:
+              compressedOwnerAvatar ?? res.business.owner_profile_image ?? dynamicOwnerFallback,
+          };
+        } catch {
+          // Persist newly registered shop locally in localStorage with a unique string ID even if backend is unavailable
+          createdShop = {
+            id: createShopId(),
+            owner_id: user.id,
+            owner_name: user.name,
+            name: formState.name.trim(),
+            category: formState.category.trim(),
+            area: formState.area.trim(),
+            phone: formState.phone.trim(),
+            description: formState.description.trim(),
+            open_time: formState.open_time.trim(),
+            close_time: formState.close_time.trim(),
+            shop_image: compressedShopImage ?? dynamicShopFallback,
+            owner_profile_image: compressedOwnerAvatar ?? dynamicOwnerFallback,
+            average_rating: null,
+            review_count: 0,
+            created_at: new Date().toISOString(),
+          };
+        }
+
+        onShopCreated(createdShop);
       }
 
       setShowForm(false);
@@ -219,38 +353,55 @@ export function OwnerPortal({
     }
   }
 
-  async function handleDeleteBusiness(id: number) {
+  async function handleDeleteBusiness(id: ShopId) {
     if (!token) return;
     setError(null);
     try {
-      await apiRequest(`/api/businesses/${id}`, {
+      await apiRequest(`/api/businesses/${encodeURIComponent(String(id))}`, {
         method: 'DELETE',
         token,
       });
-      setBusinesses((prev) => prev.filter((item) => item.id !== id));
-      setBookings((prev) => prev.filter((item) => item.business_id !== id));
-      setConfirmDeleteId(null);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to delete business.');
+    } catch {
+      // Proceed to remove from localStorage even if already absent on server
     }
+    onShopDeleted(id);
+    setBookings((prev) => prev.filter((item) => !idsMatch(item.business_id, id)));
+    setConfirmDeleteId(null);
   }
 
-  async function handleUpdateBookingStatus(bookingId: number, status: BookingStatus) {
+  async function handleUpdateBookingStatus(bookingId: ShopId, status: BookingStatus) {
     if (!token) return;
     setUpdatingBookingId(bookingId);
     setError(null);
     try {
-      const res = await apiRequest<{ booking: Booking }>(`/api/bookings/${bookingId}/status`, {
-        method: 'PATCH',
-        token,
-        body: { status },
-      });
+      const res = await apiRequest<{ booking: Booking }>(
+        `/api/bookings/${encodeURIComponent(String(bookingId))}/status`,
+        {
+          method: 'PATCH',
+          token,
+          body: { status },
+        }
+      );
+      updateBookingStatusInStorage(bookingId, res.booking.status);
       setBookings((prev) =>
-        prev.map((item) => (item.id === bookingId ? res.booking : item))
+        prev.map((item) => (idsMatch(item.id, bookingId) ? res.booking : item))
       );
       onStatusUpdated?.(status, res.booking.customer_name);
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to update booking status.');
+      const targetBooking = bookings.find((item) => idsMatch(item.id, bookingId));
+      const errMsg = err instanceof Error ? err.message : '';
+      const isLocalOnly =
+        targetBooking && /not found|invalid|failed to fetch|network/i.test(errMsg);
+
+      if (isLocalOnly) {
+        updateBookingStatusInStorage(bookingId, status);
+        setBookings((prev) =>
+          prev.map((item) => (idsMatch(item.id, bookingId) ? { ...item, status } : item))
+        );
+        onStatusUpdated?.(status, targetBooking.customer_name);
+      } else {
+        setError(err instanceof Error ? err.message : 'Failed to update booking status.');
+      }
     } finally {
       setUpdatingBookingId(null);
     }
@@ -283,8 +434,8 @@ export function OwnerPortal({
   }
 
   const istClock = getCurrentIstTime(nowTick).formattedTime;
-  const openCount = businesses.filter((b) =>
-    isBusinessOpenInIst(b.open_time, b.close_time, nowTick)
+  const openCount = businesses.filter(
+    (b) => getShopLiveStatus(b.open_time, b.close_time, nowTick) === 'Open'
   ).length;
   const pendingCount = bookings.filter((bk) => bk.status === 'Pending').length;
   const completedCount = bookings.filter((bk) => bk.status === 'Completed').length;
@@ -424,7 +575,7 @@ export function OwnerPortal({
                       src={ownerAvatarPreview}
                       alt="Owner avatar preview"
                       referrerPolicy="no-referrer"
-                      className="w-full h-full object-cover"
+                      className="w-full h-full object-cover object-top"
                     />
                   </div>
                   <div className="space-y-1.5">
@@ -474,7 +625,18 @@ export function OwnerPortal({
                 <select
                   id="biz-category"
                   value={formState.category}
-                  onChange={(e) => setFormState((s) => ({ ...s, category: e.target.value }))}
+                  onChange={(e) => {
+                    const nextCategory = e.target.value;
+                    setFormState((s) => ({ ...s, category: nextCategory }));
+                    if (editingBusinessId === null && !shopImageFile) {
+                      setShopImagePreview(
+                        pickFallbackShopImage(
+                          nextCategory,
+                          allShops.map((s) => s.shop_image)
+                        )
+                      );
+                    }
+                  }}
                   className="w-full px-3.5 py-2 text-sm bg-white border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-600"
                 >
                   {BUSINESS_CATEGORIES.map((category) => (
@@ -607,9 +769,13 @@ export function OwnerPortal({
         ) : (
           <div className="grid grid-cols-1 md:grid-cols-2 gap-5">
             {businesses.map((business) => {
-              const isOpen = isBusinessOpenInIst(business.open_time, business.close_time, nowTick);
-              const hoursLabel = formatOperatingHours(business.open_time, business.close_time);
-              const isConfirmingDelete = confirmDeleteId === business.id;
+              const statusSummary = getShopStatusSummary(
+                business.open_time,
+                business.close_time,
+                nowTick
+              );
+              const { isOpen, hoursLabel } = statusSummary;
+              const isConfirmingDelete = idsMatch(confirmDeleteId, business.id);
 
               return (
                 <article
@@ -618,45 +784,34 @@ export function OwnerPortal({
                 >
                   <div>
                     <div className="h-36 bg-slate-100 border-b border-slate-100 overflow-hidden">
-                      <img
-                        src={business.shop_image || DEFAULT_SHOP_IMAGE}
+                      <ShopImage
+                        src={business.shop_image}
+                        category={business.category}
                         alt={`${business.name} banner`}
-                        referrerPolicy="no-referrer"
-                        onError={(e) => {
-                          if (!e.currentTarget.src.endsWith(DEFAULT_SHOP_IMAGE)) {
-                            e.currentTarget.src = DEFAULT_SHOP_IMAGE;
-                          }
-                        }}
                         className="w-full h-full object-cover"
                       />
                     </div>
 
                     <div className="p-5 space-y-2.5">
-                      <div className="flex items-start justify-between gap-3">
+                      <div className="space-y-1.5">
                         <div className="flex items-center gap-2.5 min-w-0">
-                          <img
-                            src={business.owner_profile_image || DEFAULT_OWNER_AVATAR}
-                            alt={business.owner_name || 'Owner'}
-                            referrerPolicy="no-referrer"
-                            onError={(e) => {
-                              if (!e.currentTarget.src.endsWith(DEFAULT_OWNER_AVATAR)) {
-                                e.currentTarget.src = DEFAULT_OWNER_AVATAR;
-                              }
-                            }}
-                            className="w-8 h-8 rounded-full object-cover border border-slate-200 shrink-0"
+                          <OwnerAvatar
+                            src={business.owner_profile_image}
+                            name={business.owner_name || 'Local Owner'}
+                            sizeClass="w-8 h-8"
                           />
                           <h3 className="text-base font-bold text-slate-900 truncate">
                             {business.name}
                           </h3>
                         </div>
                         <span
-                          className={`inline-flex items-center px-2 py-0.5 rounded-md text-xs font-semibold border whitespace-nowrap shrink-0 ${
+                          className={`inline-flex items-center px-2 py-0.5 rounded-md text-xs font-semibold border whitespace-nowrap tabular-nums ${
                             isOpen
                               ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
                               : 'bg-red-50 text-red-700 border-red-200'
                           }`}
                         >
-                          {isOpen ? 'Open' : 'Closed'}
+                          {statusSummary.badgeLabel}
                         </span>
                       </div>
 

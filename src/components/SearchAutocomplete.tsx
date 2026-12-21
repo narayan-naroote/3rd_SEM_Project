@@ -1,20 +1,15 @@
 import { useEffect, useRef, useState, type KeyboardEvent } from 'react';
 import { Search, Store, Tag } from 'lucide-react';
-import { apiRequest } from '../utils/api';
-import { isBusinessOpenInIst } from '../utils/timeIst';
+import { getShopStatusSummary } from '../utils/timeIst';
+import type { Business, ShopId } from '../types/marketplace';
 
 export interface ShopSuggestion {
-  id: number;
+  id: ShopId;
   name: string;
   category: string;
   area: string;
   open_time: string;
   close_time: string;
-}
-
-interface SuggestResponse {
-  categories: string[];
-  shops: ShopSuggestion[];
 }
 
 type FlatSuggestion =
@@ -23,10 +18,12 @@ type FlatSuggestion =
 
 interface SearchAutocompleteProps {
   value: string;
+  shops?: Business[];
+  nowTick?: Date;
   onChange: (value: string) => void;
   onSubmitSearch: (query: string) => void;
   onSelectCategory: (category: string) => void;
-  onSelectShop: (shopId: number) => void;
+  onSelectShop: (shopId: ShopId) => void;
   placeholder?: string;
   showSearchButton?: boolean;
   inputClassName?: string;
@@ -35,12 +32,14 @@ interface SearchAutocompleteProps {
 
 /**
  * Google / YouTube-style live search autocomplete component:
- * - Debounces 200ms before calling GET /api/businesses/suggest?q=
+ * - Debounces 200ms before matching against the persistent shop list (localStorage + backend synced)
  * - Groups matching Categories/Services and matching Shops with live IST Open/Closed indicator
  * - Supports ArrowUp, ArrowDown, Enter, Escape, and outside-click dismissal
  */
 export function SearchAutocomplete({
   value,
+  shops = [],
+  nowTick,
   onChange,
   onSubmitSearch,
   onSelectCategory,
@@ -50,8 +49,8 @@ export function SearchAutocomplete({
   inputClassName = '',
   containerClassName = '',
 }: SearchAutocompleteProps) {
-  const [categories, setCategories] = useState<string[]>([]);
-  const [shops, setShops] = useState<ShopSuggestion[]>([]);
+  const [suggestedCategories, setSuggestedCategories] = useState<string[]>([]);
+  const [suggestedShops, setSuggestedShops] = useState<ShopSuggestion[]>([]);
   const [isOpen, setIsOpen] = useState(false);
   const [highlightedIndex, setHighlightedIndex] = useState(-1);
   const wrapperRef = useRef<HTMLDivElement>(null);
@@ -68,50 +67,72 @@ export function SearchAutocomplete({
     return () => document.removeEventListener('mousedown', handleOutsideClick);
   }, []);
 
-  // Debounced (200ms) fetch to /api/businesses/suggest?q=
+  // Debounced (200ms) live suggestion matching across persistent shops
   useEffect(() => {
-    const trimmed = value.trim();
+    const trimmed = value.trim().toLowerCase();
     if (trimmed.length === 0) {
-      setCategories([]);
-      setShops([]);
+      setSuggestedCategories([]);
+      setSuggestedShops([]);
       setIsOpen(false);
       setHighlightedIndex(-1);
       return;
     }
 
-    let cancelled = false;
-    const timer = window.setTimeout(async () => {
-      try {
-        const res = await apiRequest<SuggestResponse>(
-          `/api/businesses/suggest?q=${encodeURIComponent(trimmed)}`
-        );
-        if (cancelled) return;
-        setCategories(res.categories);
-        setShops(res.shops);
-        setIsOpen(res.categories.length > 0 || res.shops.length > 0);
-        setHighlightedIndex(-1);
-      } catch {
-        if (!cancelled) {
-          setCategories([]);
-          setShops([]);
-          setIsOpen(false);
+    const timer = window.setTimeout(() => {
+      const catSet = new Set<string>();
+      for (const s of shops) {
+        if (s.category.toLowerCase().includes(trimmed)) {
+          catSet.add(s.category);
         }
       }
+      const nextCategories = Array.from(catSet).sort().slice(0, 4);
+
+      const nextShops = shops
+        .filter((s) =>
+          [s.name, s.category, s.description, s.area].some((field) =>
+            field.toLowerCase().includes(trimmed)
+          )
+        )
+        .sort((a, b) => {
+          const aScore = a.name.toLowerCase().startsWith(trimmed)
+            ? 0
+            : a.category.toLowerCase().startsWith(trimmed)
+              ? 1
+              : 2;
+          const bScore = b.name.toLowerCase().startsWith(trimmed)
+            ? 0
+            : b.category.toLowerCase().startsWith(trimmed)
+              ? 1
+              : 2;
+          if (aScore !== bScore) return aScore - bScore;
+          return a.name.localeCompare(b.name);
+        })
+        .slice(0, 8)
+        .map((s) => ({
+          id: s.id,
+          name: s.name,
+          category: s.category,
+          area: s.area,
+          open_time: s.open_time,
+          close_time: s.close_time,
+        }));
+
+      setSuggestedCategories(nextCategories);
+      setSuggestedShops(nextShops);
+      setIsOpen(nextCategories.length > 0 || nextShops.length > 0);
+      setHighlightedIndex(-1);
     }, 200);
 
-    return () => {
-      cancelled = true;
-      window.clearTimeout(timer);
-    };
-  }, [value]);
+    return () => window.clearTimeout(timer);
+  }, [value, shops]);
 
   const flatSuggestions: FlatSuggestion[] = [
-    ...categories.map((cat) => ({
+    ...suggestedCategories.map((cat) => ({
       kind: 'category' as const,
       label: `${cat} (Service)`,
       category: cat,
     })),
-    ...shops.map((shop) => ({
+    ...suggestedShops.map((shop) => ({
       kind: 'shop' as const,
       shop,
     })),
@@ -151,9 +172,7 @@ export function SearchAutocomplete({
     if (event.key === 'ArrowUp') {
       if (isOpen && flatSuggestions.length > 0) {
         event.preventDefault();
-        setHighlightedIndex((prev) =>
-          prev <= 0 ? flatSuggestions.length - 1 : prev - 1
-        );
+        setHighlightedIndex((prev) => (prev <= 0 ? flatSuggestions.length - 1 : prev - 1));
       }
       return;
     }
@@ -225,12 +244,12 @@ export function SearchAutocomplete({
           role="listbox"
           className="absolute left-0 right-0 mt-1.5 bg-white border border-slate-200 rounded-xl shadow-lg overflow-hidden z-40 max-h-80 overflow-y-auto"
         >
-          {categories.length > 0 && (
+          {suggestedCategories.length > 0 && (
             <div className="py-1.5 border-b border-slate-100">
               <p className="px-3.5 py-1 text-[11px] font-semibold text-slate-400">
                 Categories &amp; Services
               </p>
-              {categories.map((cat, idx) => {
+              {suggestedCategories.map((cat, idx) => {
                 const isSelected = highlightedIndex === idx;
                 return (
                   <button
@@ -259,15 +278,20 @@ export function SearchAutocomplete({
             </div>
           )}
 
-          {shops.length > 0 && (
+          {suggestedShops.length > 0 && (
             <div className="py-1.5">
               <p className="px-3.5 py-1 text-[11px] font-semibold text-slate-400">
                 Matching Shops
               </p>
-              {shops.map((shop, idx) => {
-                const flatIndex = categories.length + idx;
+              {suggestedShops.map((shop, idx) => {
+                const flatIndex = suggestedCategories.length + idx;
                 const isSelected = highlightedIndex === flatIndex;
-                const openNow = isBusinessOpenInIst(shop.open_time, shop.close_time);
+                const statusSummary = getShopStatusSummary(
+                  shop.open_time,
+                  shop.close_time,
+                  nowTick
+                );
+                const openNow = statusSummary.isOpen;
 
                 return (
                   <button
@@ -290,7 +314,7 @@ export function SearchAutocomplete({
                     </div>
 
                     <span
-                      className={`inline-flex items-center gap-1.5 text-[11px] font-semibold shrink-0 ${
+                      className={`inline-flex items-center gap-1.5 text-[11px] font-semibold shrink-0 whitespace-nowrap tabular-nums ${
                         openNow ? 'text-emerald-700' : 'text-red-700'
                       }`}
                     >
@@ -300,7 +324,7 @@ export function SearchAutocomplete({
                         }`}
                         aria-hidden="true"
                       />
-                      {openNow ? 'Open' : 'Closed'}
+                      {statusSummary.badgeLabel}
                     </span>
                   </button>
                 );

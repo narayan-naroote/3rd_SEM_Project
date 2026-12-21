@@ -1,30 +1,42 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import { Clock, Heart, Star, X } from 'lucide-react';
 import { apiRequest } from '../utils/api';
 import {
-  formatOperatingHours,
+  loadBookingsFromStorage,
+  mergeBookings,
+  type RequestReceiptData,
+} from '../utils/bookingStorage';
+import { filterShopsClient, getShopById, idsMatch } from '../utils/shopStorage';
+import {
   getCurrentIstTime,
+  getShopStatusSummary,
   isBusinessOpenInIst,
 } from '../utils/timeIst';
 import {
   BUSINESS_CATEGORIES,
-  DEFAULT_OWNER_AVATAR,
-  DEFAULT_SHOP_IMAGE,
   type AuthUser,
   type Booking,
   type Business,
+  type ShopId,
 } from '../types/marketplace';
 import { BusinessDetailModal } from './BusinessDetailModal';
+import { OwnerAvatar } from './OwnerAvatar';
+import { RequestSuccessOverlay } from './RequestSuccessOverlay';
 import { SearchAutocomplete } from './SearchAutocomplete';
+import { ShopImage } from './ShopImage';
 
 interface CustomerPortalProps {
   user: AuthUser | null;
   token: string | null;
-  favoriteIds: number[];
-  onToggleFavorite: (businessId: number) => void;
+  shops: Business[];
+  loadingShops: boolean;
+  nowTick: Date;
+  favoriteIds: ShopId[];
+  onToggleFavorite: (businessId: ShopId) => void;
+  onReviewUpdated: (businessId: ShopId, averageRating: number | null, reviewCount: number) => void;
   initialSearch?: string;
   initialCategory?: string;
-  initialShopId?: number | null;
+  initialShopId?: ShopId | null;
   onClearInitialShopId?: () => void;
   onRequireCustomerAuth: () => void;
   onBookingSubmitted?: (businessName: string) => void;
@@ -32,16 +44,20 @@ interface CustomerPortalProps {
 
 /**
  * Customer Portal:
- * - Prominent SearchAutocomplete bar & filters querying GET /api/businesses?search=...&category=...&openNow=...
- * - Displays shop banner pictures, circular owner avatars, ratings, favorite heart toggle, and live IST Open/Closed badges
+ * - Reads persistent shops from shared App state (loaded from localStorage['local_marketplace_shops'])
+ * - Filters by search text, category, live IST Open Now status (auto-refreshed every 60s), and Favorites
+ * - Displays shop banner pictures, circular owner avatars, ratings, heart toggle, and live IST Open/Closed badges
  * - Opens details modal with booking form & customer reviews
- * - "My Requests" tab displaying Pending / Accepted / Completed statuses
  */
 export function CustomerPortal({
   user,
   token,
+  shops,
+  loadingShops,
+  nowTick,
   favoriteIds,
   onToggleFavorite,
+  onReviewUpdated,
   initialSearch = '',
   initialCategory = 'All',
   initialShopId = null,
@@ -62,42 +78,32 @@ export function CustomerPortal({
     setActiveTab('browse');
   }, [initialSearch, initialCategory]);
 
-  const [businesses, setBusinesses] = useState<Business[]>([]);
-  const [loadingBusinesses, setLoadingBusinesses] = useState(true);
-  const [businessError, setBusinessError] = useState<string | null>(null);
-
   const [bookings, setBookings] = useState<Booking[]>([]);
   const [loadingBookings, setLoadingBookings] = useState(false);
   const [bookingError, setBookingError] = useState<string | null>(null);
 
   const [selectedBusiness, setSelectedBusiness] = useState<Business | null>(null);
-  const [nowTick, setNowTick] = useState(() => new Date());
-
-  // Recalculate IST clock & Open/Closed badges every 60 seconds
-  useEffect(() => {
-    const timer = window.setInterval(() => {
-      setNowTick(new Date());
-    }, 60_000);
-    return () => window.clearInterval(timer);
-  }, []);
+  const [successReceipt, setSuccessReceipt] = useState<RequestReceiptData | null>(null);
 
   const istClock = getCurrentIstTime(nowTick).formattedTime;
 
   const openShopById = useCallback(
-    async (shopId: number) => {
-      const existing = businesses.find((b) => b.id === shopId);
+    async (shopId: ShopId) => {
+      const existing = getShopById(shopId, shops);
       if (existing) {
         setSelectedBusiness(existing);
         return;
       }
       try {
-        const res = await apiRequest<{ business: Business }>(`/api/businesses/${shopId}`);
+        const res = await apiRequest<{ business: Business }>(
+          `/api/businesses/${encodeURIComponent(String(shopId))}`
+        );
         setSelectedBusiness(res.business);
       } catch {
         // Ignore if shop was deleted
       }
     },
-    [businesses]
+    [shops]
   );
 
   // Open a specific shop modal when navigated directly from Home shop card or autocomplete
@@ -109,31 +115,12 @@ export function CustomerPortal({
     }
   }, [initialShopId, openShopById, onClearInitialShopId]);
 
-  const fetchBusinesses = useCallback(async () => {
-    setLoadingBusinesses(true);
-    setBusinessError(null);
-    try {
-      const params = new URLSearchParams();
-      if (searchQuery.trim()) params.set('search', searchQuery.trim());
-      if (selectedCategory !== 'All') params.set('category', selectedCategory);
-      if (openNowOnly) params.set('openNow', 'true');
-      const query = params.toString();
-      const res = await apiRequest<{ businesses: Business[] }>(
-        `/api/businesses${query ? `?${query}` : ''}`
-      );
-      setBusinesses(res.businesses);
-    } catch (err) {
-      setBusinessError(err instanceof Error ? err.message : 'Failed to load businesses.');
-    } finally {
-      setLoadingBusinesses(false);
-    }
-  }, [searchQuery, selectedCategory, openNowOnly]);
-
   const fetchCustomerBookings = useCallback(async () => {
     if (!user || user.role !== 'customer' || !token) {
       setBookings([]);
       return;
     }
+    const localBookings = loadBookingsFromStorage(user.id);
     setLoadingBookings(true);
     setBookingError(null);
     try {
@@ -141,17 +128,17 @@ export function CustomerPortal({
         `/api/bookings/customer/${user.id}`,
         { token }
       );
-      setBookings(res.bookings);
+      setBookings(mergeBookings(res.bookings, localBookings));
     } catch (err) {
-      setBookingError(err instanceof Error ? err.message : 'Failed to load your requests.');
+      if (localBookings.length > 0) {
+        setBookings(localBookings);
+      } else {
+        setBookingError(err instanceof Error ? err.message : 'Failed to load your requests.');
+      }
     } finally {
       setLoadingBookings(false);
     }
   }, [user, token]);
-
-  useEffect(() => {
-    fetchBusinesses();
-  }, [fetchBusinesses]);
 
   useEffect(() => {
     if (activeTab === 'requests') {
@@ -159,20 +146,30 @@ export function CustomerPortal({
     }
   }, [activeTab, fetchCustomerBookings]);
 
+  const filteredBusinesses = useMemo(
+    () =>
+      filterShopsClient(shops, {
+        search: searchQuery,
+        category: selectedCategory,
+        openNowOnly,
+        now: nowTick,
+        isOpenFn: isBusinessOpenInIst,
+      }),
+    [shops, searchQuery, selectedCategory, openNowOnly, nowTick]
+  );
+
+  const visibleBusinesses = favoritesOnly
+    ? filteredBusinesses.filter((b) => favoriteIds.some((favId) => idsMatch(favId, b.id)))
+    : filteredBusinesses;
+
   function handleReviewUpdated(
-    businessId: number,
+    businessId: ShopId,
     averageRating: number | null,
     reviewCount: number
   ) {
-    setBusinesses((prev) =>
-      prev.map((item) =>
-        item.id === businessId
-          ? { ...item, average_rating: averageRating, review_count: reviewCount }
-          : item
-      )
-    );
+    onReviewUpdated(businessId, averageRating, reviewCount);
     setSelectedBusiness((prev) =>
-      prev && prev.id === businessId
+      prev && idsMatch(prev.id, businessId)
         ? { ...prev, average_rating: averageRating, review_count: reviewCount }
         : prev
     );
@@ -184,10 +181,6 @@ export function CustomerPortal({
     setOpenNowOnly(false);
     setFavoritesOnly(false);
   }
-
-  const visibleBusinesses = favoritesOnly
-    ? businesses.filter((b) => favoriteIds.includes(b.id))
-    : businesses;
 
   const hasActiveFilters = Boolean(
     searchQuery.trim() || selectedCategory !== 'All' || openNowOnly || favoritesOnly
@@ -260,6 +253,8 @@ export function CustomerPortal({
               <div className="md:col-span-4">
                 <SearchAutocomplete
                   value={searchQuery}
+                  shops={shops}
+                  nowTick={nowTick}
                   onChange={setSearchQuery}
                   onSubmitSearch={(q) => setSearchQuery(q)}
                   onSelectCategory={(category) => {
@@ -339,7 +334,7 @@ export function CustomerPortal({
           </div>
 
           {/* Results Summary */}
-          {!loadingBusinesses && !businessError && (
+          {!loadingShops && (
             <p className="text-xs text-slate-500 tabular-nums">
               Showing {visibleBusinesses.length} local{' '}
               {visibleBusinesses.length === 1 ? 'business' : 'businesses'}
@@ -348,16 +343,7 @@ export function CustomerPortal({
             </p>
           )}
 
-          {businessError && (
-            <div
-              role="alert"
-              className="p-4 text-sm text-red-800 bg-red-50 border border-red-200 rounded-lg"
-            >
-              {businessError}
-            </div>
-          )}
-
-          {loadingBusinesses ? (
+          {loadingShops ? (
             <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6">
               {[1, 2, 3, 4, 5, 6].map((slot) => (
                 <div
@@ -396,9 +382,13 @@ export function CustomerPortal({
           ) : (
             <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6">
               {visibleBusinesses.map((business) => {
-                const isOpen = isBusinessOpenInIst(business.open_time, business.close_time, nowTick);
-                const hoursLabel = formatOperatingHours(business.open_time, business.close_time);
-                const isFavorited = favoriteIds.includes(business.id);
+                const statusSummary = getShopStatusSummary(
+                  business.open_time,
+                  business.close_time,
+                  nowTick
+                );
+                const { isOpen, hoursLabel } = statusSummary;
+                const isFavorited = favoriteIds.some((favId) => idsMatch(favId, business.id));
 
                 return (
                   <article
@@ -408,15 +398,10 @@ export function CustomerPortal({
                     <div>
                       {/* Shop Banner Image + Heart Toggle */}
                       <div className="relative h-44 bg-slate-100 border-b border-slate-100 overflow-hidden">
-                        <img
-                          src={business.shop_image || DEFAULT_SHOP_IMAGE}
+                        <ShopImage
+                          src={business.shop_image}
+                          category={business.category}
                           alt={`${business.name} storefront`}
-                          referrerPolicy="no-referrer"
-                          onError={(e) => {
-                            if (!e.currentTarget.src.endsWith(DEFAULT_SHOP_IMAGE)) {
-                              e.currentTarget.src = DEFAULT_SHOP_IMAGE;
-                            }
-                          }}
                           className="w-full h-full object-cover"
                         />
 
@@ -443,19 +428,19 @@ export function CustomerPortal({
                       </div>
 
                       <div className="p-5 space-y-2.5">
-                        {/* Card Header: Title + Green/Red Open/Closed Badge */}
-                        <div className="flex items-start justify-between gap-3">
+                        {/* Card Header: Title + Unified Live IST Open/Closed Timing Badge */}
+                        <div className="space-y-1.5">
                           <h2 className="text-base font-bold text-slate-900 leading-snug">
                             {business.name}
                           </h2>
                           <span
-                            className={`inline-flex items-center px-2 py-0.5 rounded-md text-xs font-semibold border whitespace-nowrap shrink-0 ${
+                            className={`inline-flex items-center px-2 py-0.5 rounded-md text-xs font-semibold border whitespace-nowrap tabular-nums ${
                               isOpen
                                 ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
                                 : 'bg-red-50 text-red-700 border-red-200'
                             }`}
                           >
-                            {isOpen ? 'Open' : 'Closed'}
+                            {statusSummary.badgeLabel}
                           </span>
                         </div>
 
@@ -487,16 +472,10 @@ export function CustomerPortal({
                     <div className="px-5 pb-5 pt-3 border-t border-slate-100 space-y-3">
                       <div className="flex items-center justify-between gap-2">
                         <div className="flex items-center gap-2 min-w-0">
-                          <img
-                            src={business.owner_profile_image || DEFAULT_OWNER_AVATAR}
-                            alt={business.owner_name || 'Business Owner'}
-                            referrerPolicy="no-referrer"
-                            onError={(e) => {
-                              if (!e.currentTarget.src.endsWith(DEFAULT_OWNER_AVATAR)) {
-                                e.currentTarget.src = DEFAULT_OWNER_AVATAR;
-                              }
-                            }}
-                            className="w-7 h-7 rounded-full object-cover border border-slate-200 shrink-0"
+                          <OwnerAvatar
+                            src={business.owner_profile_image}
+                            name={business.owner_name || 'Local Owner'}
+                            sizeClass="w-7 h-7"
                           />
                           <span className="text-xs font-medium text-slate-700 truncate">
                             {business.owner_name || 'Local Owner'}
@@ -627,20 +606,39 @@ export function CustomerPortal({
       {selectedBusiness && (
         <BusinessDetailModal
           business={selectedBusiness}
+          allShops={shops}
           user={user}
           token={token}
+          nowTick={nowTick}
           onClose={() => setSelectedBusiness(null)}
           onRequireCustomerAuth={() => {
             setSelectedBusiness(null);
             onRequireCustomerAuth();
           }}
-          onBookingCreated={(newBooking) => {
-            setBookings((prev) => [newBooking, ...prev]);
-            onBookingSubmitted?.(newBooking.business_name || selectedBusiness.name);
+          onBookingCreated={(newBooking, receipt) => {
+            setBookings((prev) => mergeBookings([newBooking], prev));
+            setSelectedBusiness(null);
+            setSuccessReceipt(receipt);
+            onBookingSubmitted?.(newBooking.business_name || receipt.shopName);
           }}
           onReviewAdded={(avg, count) =>
             handleReviewUpdated(selectedBusiness.id, avg, count)
           }
+        />
+      )}
+
+      {/* Full-Screen Payment-App-Style Booking Confirmation Overlay */}
+      {successReceipt && (
+        <RequestSuccessOverlay
+          receipt={successReceipt}
+          autoCloseSeconds={12}
+          onDone={() => {
+            setSuccessReceipt(null);
+          }}
+          onViewRequests={() => {
+            setSuccessReceipt(null);
+            setActiveTab('requests');
+          }}
         />
       )}
     </main>

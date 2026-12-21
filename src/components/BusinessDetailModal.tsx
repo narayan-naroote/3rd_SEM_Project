@@ -1,23 +1,37 @@
 import { useEffect, useState, type FormEvent } from 'react';
 import { Clock, MapPin, Phone, Star, X } from 'lucide-react';
 import { apiRequest } from '../utils/api';
-import { formatOperatingHours, isBusinessOpenInIst } from '../utils/timeIst';
 import {
-  DEFAULT_OWNER_AVATAR,
-  DEFAULT_SHOP_IMAGE,
+  formatRequestId,
+  saveBookingToStorage,
+  type RequestReceiptData,
+} from '../utils/bookingStorage';
+import {
+  calculateShopRating,
+  loadReviewsForShop,
+  mergeReviews,
+  saveReviewToStorage,
+} from '../utils/reviewStorage';
+import { createShopId, getShopById, idsMatch } from '../utils/shopStorage';
+import { formatIstReceiptTimestamp, getShopStatusSummary } from '../utils/timeIst';
+import {
   type AuthUser,
   type Booking,
   type Business,
   type Review,
 } from '../types/marketplace';
+import { OwnerAvatar } from './OwnerAvatar';
+import { ShopImage } from './ShopImage';
 
 interface BusinessDetailModalProps {
   business: Business;
+  allShops?: Business[];
   user: AuthUser | null;
   token: string | null;
+  nowTick?: Date;
   onClose: () => void;
   onRequireCustomerAuth: () => void;
-  onBookingCreated: (booking: Booking) => void;
+  onBookingCreated: (booking: Booking, receipt: RequestReceiptData) => void;
   onReviewAdded: (averageRating: number | null, reviewCount: number) => void;
 }
 
@@ -27,15 +41,20 @@ interface BusinessDetailModalProps {
  */
 export function BusinessDetailModal({
   business,
+  allShops,
   user,
   token,
+  nowTick: externalNowTick,
   onClose,
   onRequireCustomerAuth,
   onBookingCreated,
   onReviewAdded,
 }: BusinessDetailModalProps) {
-  const [liveBusiness, setLiveBusiness] = useState<Business>(business);
-  const [nowTick, setNowTick] = useState(() => new Date());
+  const [liveBusiness, setLiveBusiness] = useState<Business>(
+    () => getShopById(business.id, allShops) ?? business
+  );
+  const [internalTick, setInternalTick] = useState(() => new Date());
+  const effectiveNow = externalNowTick ?? internalTick;
 
   // Booking form state
   const [customerName, setCustomerName] = useState(user?.name ?? '');
@@ -44,7 +63,6 @@ export function BusinessDetailModal({
   const [message, setMessage] = useState('');
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [successMessage, setSuccessMessage] = useState<string | null>(null);
 
   // Reviews state
   const [reviews, setReviews] = useState<Review[]>([]);
@@ -54,28 +72,59 @@ export function BusinessDetailModal({
   const [submittingReview, setSubmittingReview] = useState(false);
   const [reviewError, setReviewError] = useState<string | null>(null);
 
-  // Refresh IST status every 60 seconds while modal is open
+  // Fallback 60-second timer if modal is rendered without an external tick
   useEffect(() => {
-    const timer = window.setInterval(() => setNowTick(new Date()), 60_000);
+    if (externalNowTick) return;
+    const timer = window.setInterval(() => setInternalTick(new Date()), 60_000);
     return () => window.clearInterval(timer);
-  }, []);
+  }, [externalNowTick]);
 
-  // Fetch latest business details and reviews from backend
+  // Load latest shop details from single source of truth + merge server & localStorage reviews
   useEffect(() => {
     let active = true;
+    const resolvedShop = getShopById(business.id, allShops) ?? business;
+    const localReviews = loadReviewsForShop(resolvedShop.id);
+    setLiveBusiness(resolvedShop);
+    setReviews(localReviews);
     setLoadingReviews(true);
 
-    Promise.all([
-      apiRequest<{ business: Business }>(`/api/businesses/${business.id}`),
-      apiRequest<{ reviews: Review[] }>(`/api/businesses/${business.id}/reviews`),
+    const encodedId = encodeURIComponent(String(resolvedShop.id));
+
+    Promise.allSettled([
+      apiRequest<{ business: Business }>(`/api/businesses/${encodedId}`),
+      apiRequest<{ reviews: Review[] }>(`/api/businesses/${encodedId}/reviews`),
     ])
-      .then(([bizRes, revRes]) => {
+      .then(([bizResult, revResult]) => {
         if (!active) return;
-        setLiveBusiness(bizRes.business);
-        setReviews(revRes.reviews);
-      })
-      .catch(() => {
-        if (active) setReviews([]);
+
+        const serverReviews =
+          revResult.status === 'fulfilled' ? revResult.value.reviews : [];
+        const mergedReviews = mergeReviews(serverReviews, localReviews);
+        const computedStats = calculateShopRating(mergedReviews);
+
+        setReviews(mergedReviews);
+
+        if (bizResult.status === 'fulfilled' && idsMatch(bizResult.value.business.id, resolvedShop.id)) {
+          setLiveBusiness({
+            ...bizResult.value.business,
+            average_rating:
+              mergedReviews.length > 0
+                ? computedStats.average_rating
+                : bizResult.value.business.average_rating,
+            review_count:
+              mergedReviews.length > 0
+                ? computedStats.review_count
+                : bizResult.value.business.review_count,
+          });
+        } else {
+          setLiveBusiness({
+            ...resolvedShop,
+            average_rating:
+              mergedReviews.length > 0 ? computedStats.average_rating : resolvedShop.average_rating,
+            review_count:
+              mergedReviews.length > 0 ? computedStats.review_count : resolvedShop.review_count,
+          });
+        }
       })
       .finally(() => {
         if (active) setLoadingReviews(false);
@@ -84,10 +133,14 @@ export function BusinessDetailModal({
     return () => {
       active = false;
     };
-  }, [business.id]);
+  }, [business, allShops]);
 
-  const isOpen = isBusinessOpenInIst(liveBusiness.open_time, liveBusiness.close_time, nowTick);
-  const hoursLabel = formatOperatingHours(liveBusiness.open_time, liveBusiness.close_time);
+  const statusSummary = getShopStatusSummary(
+    liveBusiness.open_time,
+    liveBusiness.close_time,
+    effectiveNow
+  );
+  const { isOpen, hoursLabel } = statusSummary;
 
   async function handleBookingSubmit(event: FormEvent) {
     event.preventDefault();
@@ -96,27 +149,101 @@ export function BusinessDetailModal({
       return;
     }
 
+    const trimmedName = customerName.trim();
+    const trimmedPhone = phone.trim();
+    const trimmedDate = preferredDate.trim();
+    const trimmedMessage = message.trim();
+
+    if (!trimmedName || !trimmedPhone || !trimmedDate || !trimmedMessage) {
+      setError('Please complete all service request fields.');
+      return;
+    }
+
+    // Single source of truth lookup across live state + localStorage (String() ID match)
+    const matchedShop = getShopById(liveBusiness.id, allShops) ?? getShopById(business.id, allShops);
+    if (!matchedShop) {
+      setError('Selected business does not exist.');
+      return;
+    }
+
     setError(null);
-    setSuccessMessage(null);
     setSubmitting(true);
 
     try {
-      const res = await apiRequest<{ booking: Booking }>('/api/bookings', {
-        method: 'POST',
-        token,
-        body: {
-          business_id: liveBusiness.id,
-          customer_name: customerName,
-          phone,
-          preferred_date: preferredDate,
-          message,
-        },
-      });
-      onBookingCreated(res.booking);
-      setSuccessMessage('Your service request has been sent. You can track it in My Requests.');
+      let savedBooking: Booking;
+
+      try {
+        const res = await apiRequest<{ booking: Booking }>('/api/bookings', {
+          method: 'POST',
+          token,
+          body: {
+            business_id: matchedShop.id,
+            customer_name: trimmedName,
+            phone: trimmedPhone,
+            preferred_date: trimmedDate,
+            message: trimmedMessage,
+          },
+        });
+        savedBooking = {
+          ...res.booking,
+          business_id: res.booking.business_id ?? matchedShop.id,
+          business_name: res.booking.business_name || matchedShop.name,
+          business_category: res.booking.business_category || matchedShop.category,
+          business_area: res.booking.business_area || matchedShop.area,
+          business_phone: res.booking.business_phone || matchedShop.phone,
+        };
+      } catch (apiErr) {
+        const errMsg = apiErr instanceof Error ? apiErr.message : '';
+        const isMissingOnServer =
+          /does not exist|not found|valid business id|invalid business id|failed to fetch|network/i.test(
+            errMsg
+          );
+
+        // If this shop exists in localStorage/live state (e.g. registered locally or after DB reset),
+        // persist the request directly in localStorage instead of failing with "Selected business does not exist."
+        if (isMissingOnServer) {
+          savedBooking = {
+            id: createShopId(),
+            business_id: String(matchedShop.id),
+            business_name: matchedShop.name,
+            business_category: matchedShop.category,
+            business_area: matchedShop.area,
+            business_phone: matchedShop.phone,
+            customer_id: user.id,
+            customer_name: trimmedName,
+            phone: trimmedPhone,
+            preferred_date: trimmedDate,
+            message: trimmedMessage,
+            status: 'Pending',
+            created_at: new Date().toISOString(),
+          };
+        } else {
+          throw apiErr;
+        }
+      }
+
+      // Persist request to localStorage alongside shops BEFORE triggering the success overlay
+      saveBookingToStorage(savedBooking);
+
+      const receipt: RequestReceiptData = {
+        requestId: formatRequestId(savedBooking.id),
+        shopName: matchedShop.name,
+        ownerName: matchedShop.owner_name || 'Local Business Owner',
+        serviceRequested: trimmedMessage
+          ? `${matchedShop.category} · ${trimmedMessage}`
+          : matchedShop.category,
+        preferredSlot: trimmedDate || undefined,
+        submittedAtIst: formatIstReceiptTimestamp(savedBooking.created_at || new Date()),
+      };
+
+      // Reset/clear all request form fields automatically after successful save
+      setCustomerName(user.name);
       setPhone('');
       setPreferredDate('');
       setMessage('');
+
+      // Trigger the full-screen PhonePe/Google Pay-style confirmation overlay
+      onBookingCreated(savedBooking, receipt);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Could not submit booking request.');
     } finally {
@@ -131,31 +258,84 @@ export function BusinessDetailModal({
       return;
     }
 
+    const trimmedComment = reviewComment.trim();
+    if (!trimmedComment) {
+      setReviewError('Please write a short review comment.');
+      return;
+    }
+
+    // Single source of truth lookup across live state + localStorage (String() ID match)
+    const matchedShop = getShopById(liveBusiness.id, allShops) ?? getShopById(business.id, allShops);
+    if (!matchedShop) {
+      setReviewError('Selected business does not exist.');
+      return;
+    }
+
     setReviewError(null);
     setSubmittingReview(true);
 
     try {
-      const res = await apiRequest<{
-        review: Review;
-        average_rating: number | null;
-        review_count: number;
-      }>(`/api/businesses/${liveBusiness.id}/reviews`, {
-        method: 'POST',
-        token,
-        body: {
+      let createdReview: Review;
+      let nextMergedReviews: Review[];
+      let averageRating: number | null;
+      let reviewCount: number;
+
+      try {
+        const res = await apiRequest<{
+          review: Review;
+          average_rating: number | null;
+          review_count: number;
+        }>(`/api/businesses/${encodeURIComponent(String(matchedShop.id))}/reviews`, {
+          method: 'POST',
+          token,
+          body: {
+            rating: reviewRating,
+            comment: trimmedComment,
+          },
+        });
+        createdReview = res.review;
+        saveReviewToStorage(createdReview);
+        nextMergedReviews = mergeReviews([createdReview], reviews);
+        const stats = calculateShopRating(nextMergedReviews);
+        averageRating = stats.average_rating ?? res.average_rating;
+        reviewCount = Math.max(stats.review_count, res.review_count);
+      } catch (apiErr) {
+        const errMsg = apiErr instanceof Error ? apiErr.message : '';
+        const isMissingOnServer =
+          /does not exist|not found|valid business id|invalid business id|failed to fetch|network/i.test(
+            errMsg
+          );
+
+        if (!isMissingOnServer) {
+          throw apiErr;
+        }
+
+        // Persist review in localStorage for locally registered shops and recalculate rating immediately
+        createdReview = {
+          id: createShopId(),
+          business_id: String(matchedShop.id),
+          customer_id: user.id,
+          customer_name: user.name,
           rating: reviewRating,
-          comment: reviewComment,
-        },
-      });
-      setReviews((prev) => [res.review, ...prev]);
+          comment: trimmedComment,
+          created_at: new Date().toISOString(),
+        };
+        saveReviewToStorage(createdReview);
+        nextMergedReviews = mergeReviews([createdReview], reviews);
+        const stats = calculateShopRating(nextMergedReviews);
+        averageRating = stats.average_rating;
+        reviewCount = stats.review_count;
+      }
+
+      setReviews(nextMergedReviews);
       setLiveBusiness((prev) => ({
         ...prev,
-        average_rating: res.average_rating,
-        review_count: res.review_count,
+        average_rating: averageRating,
+        review_count: reviewCount,
       }));
       setReviewComment('');
       setReviewRating(5);
-      onReviewAdded(res.average_rating, res.review_count);
+      onReviewAdded(averageRating, reviewCount);
     } catch (err) {
       setReviewError(err instanceof Error ? err.message : 'Could not submit review.');
     } finally {
@@ -173,15 +353,10 @@ export function BusinessDetailModal({
       <div className="bg-white border border-slate-200 rounded-xl shadow-lg w-full max-w-2xl max-h-[90vh] overflow-y-auto">
         {/* Shop Banner Image */}
         <div className="relative h-52 sm:h-60 bg-slate-100 border-b border-slate-200 overflow-hidden">
-          <img
-            src={liveBusiness.shop_image || DEFAULT_SHOP_IMAGE}
+          <ShopImage
+            src={liveBusiness.shop_image}
+            category={liveBusiness.category}
             alt={`${liveBusiness.name} shop banner`}
-            referrerPolicy="no-referrer"
-            onError={(e) => {
-              if (!e.currentTarget.src.endsWith(DEFAULT_SHOP_IMAGE)) {
-                e.currentTarget.src = DEFAULT_SHOP_IMAGE;
-              }
-            }}
             className="w-full h-full object-cover"
           />
           <button
@@ -202,13 +377,13 @@ export function BusinessDetailModal({
                 {liveBusiness.name}
               </h2>
               <span
-                className={`inline-flex items-center px-2.5 py-0.5 rounded-md text-xs font-semibold border ${
+                className={`inline-flex items-center px-2.5 py-0.5 rounded-md text-xs font-semibold border whitespace-nowrap tabular-nums ${
                   isOpen
                     ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
                     : 'bg-red-50 text-red-700 border-red-200'
                 }`}
               >
-                {isOpen ? 'Open now' : 'Closed now'}
+                {statusSummary.badgeLabel}
               </span>
             </div>
             <div className="flex flex-wrap items-center gap-2 text-sm text-slate-600">
@@ -230,16 +405,10 @@ export function BusinessDetailModal({
 
           {/* Owner Profile Picture & Name */}
           <div className="flex items-center gap-2.5 shrink-0">
-            <img
-              src={liveBusiness.owner_profile_image || DEFAULT_OWNER_AVATAR}
-              alt={liveBusiness.owner_name || 'Shop Owner'}
-              referrerPolicy="no-referrer"
-              onError={(e) => {
-                if (!e.currentTarget.src.endsWith(DEFAULT_OWNER_AVATAR)) {
-                  e.currentTarget.src = DEFAULT_OWNER_AVATAR;
-                }
-              }}
-              className="w-10 h-10 rounded-full object-cover border border-slate-200"
+            <OwnerAvatar
+              src={liveBusiness.owner_profile_image}
+              name={liveBusiness.owner_name || 'Business Owner'}
+              sizeClass="w-10 h-10"
             />
             <div className="text-xs">
               <p className="text-slate-500">Managed by</p>
@@ -321,14 +490,6 @@ export function BusinessDetailModal({
                     className="p-3 text-sm text-red-800 bg-red-50 border border-red-200 rounded-lg"
                   >
                     {error}
-                  </div>
-                )}
-                {successMessage && (
-                  <div
-                    role="status"
-                    className="p-3 text-sm text-emerald-800 bg-emerald-50 border border-emerald-200 rounded-lg"
-                  >
-                    {successMessage}
                   </div>
                 )}
 

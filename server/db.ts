@@ -1,6 +1,11 @@
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { hashPassword } from './auth.ts';
+import { SEED_MEDIA_BY_SHOP_NAME, SEED_SHOP_MEDIA } from '../src/data/mediaCatalog.ts';
+import {
+  SEED_DEMO_HOURS,
+  SEED_DEMO_HOURS_BY_SHOP_NAME,
+} from '../src/data/seedDemoHours.ts';
 
 let dbInstance: DatabaseSync | null = null;
 
@@ -43,6 +48,7 @@ export function getDb(): DatabaseSync {
       close_time TEXT NOT NULL DEFAULT '18:00',
       shop_image TEXT NOT NULL DEFAULT '/defaults/shop-default.svg',
       owner_profile_image TEXT NOT NULL DEFAULT '${DEFAULT_OWNER_AVATAR}',
+      owner_display_name TEXT,
       created_at TEXT NOT NULL,
       FOREIGN KEY (owner_id) REFERENCES users(id) ON DELETE CASCADE
     );
@@ -96,8 +102,81 @@ export function getDb(): DatabaseSync {
   `);
 
   dbInstance = db;
+  ensureOwnerDisplayNameColumn(db);
   seedInitialData(db);
+  migrateSeedShopMedia(db);
+  migrateSeedShopHours(db);
   return dbInstance;
+}
+
+/**
+ * Adds owner_display_name column to pre-existing SQLite databases safely.
+ */
+function ensureOwnerDisplayNameColumn(db: DatabaseSync): void {
+  const columns = db.prepare('PRAGMA table_info(businesses)').all() as Array<{ name: string }>;
+  const hasColumn = columns.some((col) => col.name === 'owner_display_name');
+  if (!hasColumn) {
+    db.exec('ALTER TABLE businesses ADD COLUMN owner_display_name TEXT;');
+  }
+}
+
+/**
+ * Idempotently upgrades existing seeded shops in marketplace.db so every shop has
+ * its own unique high-res storefront photo, unique owner portrait, and distinct owner display name.
+ */
+function migrateSeedShopMedia(db: DatabaseSync): void {
+  const updateStmt = db.prepare(`
+    UPDATE businesses
+    SET shop_image = ?, owner_profile_image = ?, owner_display_name = ?
+    WHERE name = ?
+      AND (
+        owner_profile_image = ?
+        OR owner_display_name IS NULL
+        OR owner_display_name = ''
+        OR shop_image LIKE '/defaults/%'
+        OR (name = 'BuildRight Hardware' AND shop_image = '/src/assets/images/shop_electrical_hardware_1797527270376.jpg')
+      )
+  `);
+
+  for (const media of SEED_SHOP_MEDIA) {
+    updateStmt.run(
+      media.shopImage,
+      media.ownerAvatar,
+      media.ownerDisplayName,
+      media.shopName,
+      DEFAULT_OWNER_AVATAR
+    );
+  }
+}
+
+/**
+ * Idempotently upgrades existing demo shops still carrying legacy default hours
+ * to realistic, category-matched IST hours without overwriting owner-customized hours.
+ */
+function migrateSeedShopHours(db: DatabaseSync): void {
+  const updateHoursStmt = db.prepare(`
+    UPDATE businesses
+    SET open_time = ?, close_time = ?
+    WHERE name = ?
+      AND open_time = ?
+      AND close_time = ?
+  `);
+
+  for (const spec of SEED_DEMO_HOURS) {
+    if (
+      spec.open_time === spec.legacyOpenTime &&
+      spec.close_time === spec.legacyCloseTime
+    ) {
+      continue;
+    }
+    updateHoursStmt.run(
+      spec.open_time,
+      spec.close_time,
+      spec.shopName,
+      spec.legacyOpenTime,
+      spec.legacyCloseTime
+    );
+  }
 }
 
 function ensureUser(
@@ -178,8 +257,8 @@ function seedInitialData(db: DatabaseSync): void {
     nowIso
   );
 
-  // Mix of standard hours (09:30 - 18:00) and early/late schedules (07:00 - 21:00 / 22:00)
-  // so both Open and Closed badges and the "Open Now Only" filter work immediately.
+  // Realistic, varied category-based IST hours (shared with src/data/seedDemoHours.ts).
+  // No hardcoded Open/Closed status is stored—every shop is evaluated dynamically in IST.
   const seedBusinesses = [
     {
       name: 'Shree Ganesh Electricals',
@@ -188,8 +267,8 @@ function seedInitialData(db: DatabaseSync): void {
       phone: '+91 98450 11234',
       description:
         'Trusted home and shop wiring specialists for MCB board repairs, ceiling fan fitting, inverter backup setup, and short-circuit troubleshooting.',
-      open_time: '09:30',
-      close_time: '18:00',
+      open_time: '09:00',
+      close_time: '19:30',
       shop_image: '/src/assets/images/shop_electrical_hardware_1797527270376.jpg',
     },
     {
@@ -199,8 +278,8 @@ function seedInitialData(db: DatabaseSync): void {
       phone: '+91 98220 44519',
       description:
         'Fast doorstep leak repair, bathroom tap and sanitary fittings, concealed pipe installation, and overhead water tank cleaning.',
-      open_time: '09:30',
-      close_time: '18:00',
+      open_time: '08:30',
+      close_time: '19:00',
       shop_image: '/defaults/shop-plumber.svg',
     },
     {
@@ -210,8 +289,8 @@ function seedInitialData(db: DatabaseSync): void {
       phone: '+91 98140 77890',
       description:
         'Complete two-wheeler and car servicing, tubeless puncture repair, engine oil change, brake pad replacement, and battery checkups.',
-      open_time: '09:30',
-      close_time: '18:00',
+      open_time: '09:00',
+      close_time: '19:30',
       shop_image: '/defaults/shop-mechanic.svg',
     },
     {
@@ -221,8 +300,8 @@ function seedInitialData(db: DatabaseSync): void {
       phone: '+91 98201 33482',
       description:
         'Daily household essentials, unpolished grains, farm-fresh seasonal vegetables, dairy products, and prompt neighborhood home delivery.',
-      open_time: '07:00',
-      close_time: '21:30',
+      open_time: '08:00',
+      close_time: '22:00',
       shop_image: '/defaults/shop-grocery.svg',
     },
     {
@@ -233,7 +312,7 @@ function seedInitialData(db: DatabaseSync): void {
       description:
         'Warm morning bread loaves, custom eggless birthday cakes, savory puffs, mithai boxes, and freshly brewed filter coffee.',
       open_time: '07:00',
-      close_time: '21:00',
+      close_time: '21:30',
       shop_image: '/src/assets/images/shop_bakery_cafe_1797527269109.jpg',
     },
     {
@@ -243,8 +322,8 @@ function seedInitialData(db: DatabaseSync): void {
       phone: '+91 98300 67211',
       description:
         'Licensed chemist stocking prescription medicines, first-aid kits, blood pressure monitors, glucometer strips, and baby care essentials.',
-      open_time: '07:00',
-      close_time: '22:00',
+      open_time: '08:00',
+      close_time: '23:30',
       shop_image: '/src/assets/images/shop_pharmacy_wellness_1797527270171.jpg',
     },
     {
@@ -255,7 +334,7 @@ function seedInitialData(db: DatabaseSync): void {
       description:
         'Hygienic neighborhood grooming studio offering precision haircuts, beard trimming, charcoal facials, and relaxing head massages.',
       open_time: '10:00',
-      close_time: '20:30',
+      close_time: '21:00',
       shop_image: '/defaults/shop-salon.svg',
     },
     {
@@ -265,8 +344,8 @@ function seedInitialData(db: DatabaseSync): void {
       phone: '+91 98490 21987',
       description:
         'Same-day smartphone screen replacement, laptop SSD/RAM upgrades, OS and software setup, and original charging accessories.',
-      open_time: '09:30',
-      close_time: '18:00',
+      open_time: '10:00',
+      close_time: '20:30',
       shop_image: '/src/assets/images/shop_tech_repair_1797527269733.jpg',
     },
     {
@@ -276,8 +355,8 @@ function seedInitialData(db: DatabaseSync): void {
       phone: '+91 98110 43290',
       description:
         'Bespoke formal shirts, trousers, ethnic kurta sets, blouse fitting, and quick garment alterations with clean finishing.',
-      open_time: '10:00',
-      close_time: '19:00',
+      open_time: '10:30',
+      close_time: '21:00',
       shop_image: '/defaults/shop-tailor.svg',
     },
     {
@@ -287,7 +366,7 @@ function seedInitialData(db: DatabaseSync): void {
       phone: '+91 97650 31044',
       description:
         'Notebooks, engineering drawing sheets, high-speed color printouts, spiral binding, lamination, and college project supplies.',
-      open_time: '08:30',
+      open_time: '10:00',
       close_time: '20:00',
       shop_image: '/defaults/shop-stationery.svg',
     },
@@ -298,8 +377,8 @@ function seedInitialData(db: DatabaseSync): void {
       phone: '+91 98250 74123',
       description:
         'Quality hand tools, interior and exterior wall paints, branded door locks, adhesives, and everyday home improvement fittings.',
-      open_time: '09:30',
-      close_time: '18:00',
+      open_time: '09:00',
+      close_time: '19:30',
       shop_image: '/src/assets/images/shop_electrical_hardware_1797527270376.jpg',
     },
     {
@@ -310,7 +389,7 @@ function seedInitialData(db: DatabaseSync): void {
       description:
         'Gentle dry cleaning for silk sarees and suits, crisp steam ironing, stain removal, and scheduled doorstep pickup and drop.',
       open_time: '08:00',
-      close_time: '20:00',
+      close_time: '20:30',
       shop_image: '/defaults/shop-laundry.svg',
     },
     {
@@ -331,8 +410,8 @@ function seedInitialData(db: DatabaseSync): void {
       phone: '+91 98470 15678',
       description:
         'Computerized eye testing, blue-light prescription glasses, lightweight frames, contact lenses, and UV-protected sunglasses.',
-      open_time: '09:30',
-      close_time: '18:00',
+      open_time: '10:00',
+      close_time: '20:00',
       shop_image: '/defaults/shop-optical.svg',
     },
     {
@@ -350,13 +429,15 @@ function seedInitialData(db: DatabaseSync): void {
 
   const insertBiz = db.prepare(`
     INSERT INTO businesses (
-      owner_id, name, category, area, phone, description, open_time, close_time, shop_image, owner_profile_image, created_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      owner_id, name, category, area, phone, description, open_time, close_time, shop_image, owner_profile_image, owner_display_name, created_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
   `);
 
   const businessIdsByName = new Map<string, number>();
 
   for (const biz of seedBusinesses) {
+    const uniqueMedia = SEED_MEDIA_BY_SHOP_NAME[biz.name];
+    const hourSpec = SEED_DEMO_HOURS_BY_SHOP_NAME[biz.name];
     const res = insertBiz.run(
       ownerId,
       biz.name,
@@ -364,10 +445,11 @@ function seedInitialData(db: DatabaseSync): void {
       biz.area,
       biz.phone,
       biz.description,
-      biz.open_time,
-      biz.close_time,
-      biz.shop_image,
-      DEFAULT_OWNER_AVATAR,
+      hourSpec?.open_time ?? biz.open_time,
+      hourSpec?.close_time ?? biz.close_time,
+      uniqueMedia?.shopImage ?? biz.shop_image,
+      uniqueMedia?.ownerAvatar ?? DEFAULT_OWNER_AVATAR,
+      uniqueMedia?.ownerDisplayName ?? 'Rajesh Kulkarni',
       nowIso
     );
     businessIdsByName.set(biz.name, Number(res.lastInsertRowid));

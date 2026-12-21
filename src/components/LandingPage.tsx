@@ -1,18 +1,23 @@
-import { useEffect, useState } from 'react';
+import { useState } from 'react';
 import { ArrowRight, Clock, Heart, MapPin, Search, Star, Store } from 'lucide-react';
-import { apiRequest } from '../utils/api';
-import { formatOperatingHours, getCurrentIstTime, isBusinessOpenInIst } from '../utils/timeIst';
-import { DEFAULT_OWNER_AVATAR, DEFAULT_SHOP_IMAGE, type Business } from '../types/marketplace';
+import { idsMatch } from '../utils/shopStorage';
+import { getCurrentIstTime, getShopStatusSummary } from '../utils/timeIst';
+import type { Business, ShopId } from '../types/marketplace';
 import type { AppPage } from './Navbar';
+import { OwnerAvatar } from './OwnerAvatar';
 import { SearchAutocomplete } from './SearchAutocomplete';
+import { ShopImage } from './ShopImage';
 
 interface LandingPageProps {
-  favoriteIds: number[];
-  onToggleFavorite: (businessId: number) => void;
+  shops: Business[];
+  loadingShops: boolean;
+  nowTick: Date;
+  favoriteIds: ShopId[];
+  onToggleFavorite: (businessId: ShopId) => void;
   onNavigate: (page: AppPage) => void;
   onOpenAuthWithRole: (role: 'customer' | 'owner') => void;
   onSearchFromHome: (searchQuery: string, category?: string) => void;
-  onOpenShopFromHome: (shopId: number) => void;
+  onOpenShopFromHome: (shopId: ShopId) => void;
 }
 
 const QUICK_CATEGORIES = [
@@ -29,10 +34,13 @@ const QUICK_CATEGORIES = [
 /**
  * Clean, attractive Home Page arranged top-to-bottom:
  * 1. Hero Section with "Local Business Market Place", subtitle, live autocomplete search, and category chips
- * 2. All Local Shops & Services Grid (all 15+ shops with photos, owner avatars, IST status, heart toggle, View & Book)
+ * 2. All Local Shops & Services Grid (reads persisted shops from App state / localStorage with live IST status)
  * 3. Portal Cards (2-column section linking to Customer Portal and Business Owner Portal)
  */
 export function LandingPage({
+  shops,
+  loadingShops,
+  nowTick,
   favoriteIds,
   onToggleFavorite,
   onNavigate,
@@ -41,37 +49,6 @@ export function LandingPage({
   onOpenShopFromHome,
 }: LandingPageProps) {
   const [heroSearch, setHeroSearch] = useState('');
-  const [allShops, setAllShops] = useState<Business[]>([]);
-  const [loadingShops, setLoadingShops] = useState(true);
-  const [nowTick, setNowTick] = useState(() => new Date());
-
-  // Fetch all seeded and owner-registered shops directly for the Home directory
-  useEffect(() => {
-    let active = true;
-    setLoadingShops(true);
-    apiRequest<{ businesses: Business[] }>('/api/businesses')
-      .then((res) => {
-        if (active) {
-          setAllShops(res.businesses);
-        }
-      })
-      .catch(() => {
-        if (active) setAllShops([]);
-      })
-      .finally(() => {
-        if (active) setLoadingShops(false);
-      });
-    return () => {
-      active = false;
-    };
-  }, []);
-
-  // Recalculate IST clock & Open/Closed badges every 60 seconds
-  useEffect(() => {
-    const timer = window.setInterval(() => setNowTick(new Date()), 60_000);
-    return () => window.clearInterval(timer);
-  }, []);
-
   const istClock = getCurrentIstTime(nowTick).formattedTime;
 
   return (
@@ -96,6 +73,8 @@ export function LandingPage({
           <div className="text-left">
             <SearchAutocomplete
               value={heroSearch}
+              shops={shops}
+              nowTick={nowTick}
               onChange={setHeroSearch}
               onSubmitSearch={(q) => onSearchFromHome(q)}
               onSelectCategory={(cat) => onSearchFromHome('', cat)}
@@ -132,7 +111,7 @@ export function LandingPage({
               All Local Shops &amp; Services
             </h2>
             <p className="text-sm text-slate-600">
-              Browse all {allShops.length || '15+'} neighborhood shops with live IST operating hours,
+              Browse all {shops.length || '15+'} neighborhood shops with live IST operating hours,
               owner profiles, and verified ratings.
             </p>
           </div>
@@ -163,10 +142,10 @@ export function LandingPage({
           </div>
         ) : (
           <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6">
-            {allShops.map((shop) => {
-              const isOpen = isBusinessOpenInIst(shop.open_time, shop.close_time, nowTick);
-              const hoursLabel = formatOperatingHours(shop.open_time, shop.close_time);
-              const isFavorited = favoriteIds.includes(shop.id);
+            {shops.map((shop) => {
+              const statusSummary = getShopStatusSummary(shop.open_time, shop.close_time, nowTick);
+              const { isOpen } = statusSummary;
+              const isFavorited = favoriteIds.some((favId) => idsMatch(favId, shop.id));
 
               return (
                 <article
@@ -176,15 +155,10 @@ export function LandingPage({
                   <div>
                     {/* Shop Picture + Favorite Heart Toggle */}
                     <div className="relative h-44 bg-slate-100 border-b border-slate-100 overflow-hidden">
-                      <img
-                        src={shop.shop_image || DEFAULT_SHOP_IMAGE}
+                      <ShopImage
+                        src={shop.shop_image}
+                        category={shop.category}
                         alt={`${shop.name} storefront`}
-                        referrerPolicy="no-referrer"
-                        onError={(e) => {
-                          if (!e.currentTarget.src.endsWith(DEFAULT_SHOP_IMAGE)) {
-                            e.currentTarget.src = DEFAULT_SHOP_IMAGE;
-                          }
-                        }}
                         className="w-full h-full object-cover"
                       />
 
@@ -211,19 +185,19 @@ export function LandingPage({
                     </div>
 
                     <div className="p-5 space-y-2.5">
-                      {/* Title + Live IST Open / Closed Badge */}
-                      <div className="flex items-start justify-between gap-2.5">
+                      {/* Title + Unified Live IST Open/Closed Timing Badge */}
+                      <div className="space-y-1.5">
                         <h3 className="text-base font-bold text-slate-900 leading-snug">
                           {shop.name}
                         </h3>
                         <span
-                          className={`inline-flex items-center px-2 py-0.5 rounded-md text-xs font-semibold border whitespace-nowrap shrink-0 ${
+                          className={`inline-flex items-center px-2 py-0.5 rounded-md text-xs font-semibold border whitespace-nowrap tabular-nums ${
                             isOpen
                               ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
                               : 'bg-red-50 text-red-700 border-red-200'
                           }`}
                         >
-                          {isOpen ? 'Open' : 'Closed'}
+                          {statusSummary.badgeLabel}
                         </span>
                       </div>
 
@@ -255,7 +229,7 @@ export function LandingPage({
                             <span className="font-normal text-slate-500">No reviews yet</span>
                           )}
                         </span>
-                        <span className="text-slate-500 tabular-nums">{hoursLabel}</span>
+                        <span className="text-slate-400 text-[11px] font-medium">IST</span>
                       </div>
                     </div>
                   </div>
@@ -263,16 +237,10 @@ export function LandingPage({
                   {/* Card Footer: Circular Owner Profile Picture + View & Book */}
                   <div className="px-5 pb-5 pt-3 border-t border-slate-100 flex items-center justify-between gap-3">
                     <div className="flex items-center gap-2 min-w-0">
-                      <img
-                        src={shop.owner_profile_image || DEFAULT_OWNER_AVATAR}
-                        alt={shop.owner_name || 'Shop Owner'}
-                        referrerPolicy="no-referrer"
-                        onError={(e) => {
-                          if (!e.currentTarget.src.endsWith(DEFAULT_OWNER_AVATAR)) {
-                            e.currentTarget.src = DEFAULT_OWNER_AVATAR;
-                          }
-                        }}
-                        className="w-7 h-7 rounded-full object-cover border border-slate-200 shrink-0"
+                      <OwnerAvatar
+                        src={shop.owner_profile_image}
+                        name={shop.owner_name || 'Local Owner'}
+                        sizeClass="w-7 h-7"
                       />
                       <span className="text-xs font-medium text-slate-700 truncate">
                         {shop.owner_name || 'Local Owner'}

@@ -7,29 +7,105 @@ import { LandingPage } from './components/LandingPage';
 import { Navbar, type AppPage } from './components/Navbar';
 import { OwnerPortal } from './components/OwnerPortal';
 import { apiRequest } from './utils/api';
-import type { AuthUser, BookingStatus, Notification, UserRole } from './types/marketplace';
+import { calculateShopRating, loadAllReviewsFromStorage } from './utils/reviewStorage';
+import {
+  idsMatch,
+  loadShopsFromStorage,
+  migrateLegacyStoredShops,
+  saveShopsToStorage,
+} from './utils/shopStorage';
+import type {
+  AuthUser,
+  BookingStatus,
+  Business,
+  Notification,
+  ShopId,
+  UserRole,
+} from './types/marketplace';
 
 /**
- * Root application shell managing active view, in-memory authentication state,
- * persistent user favorites, home-to-customer search routing, 10-second notification polling,
- * and live toast alerts.
+ * Root application shell managing:
+ * - Persistent shop list stored in localStorage ('local_marketplace_shops'), seeded from backend only when empty
+ * - Single synchronized 60-second live IST timer (nowTick) shared across Navbar, Home, Customer & Owner portals
+ * - Active view, in-memory authentication state, favorites, notification polling, and live toast alerts
  */
 export default function App() {
   const [currentPage, setCurrentPage] = useState<AppPage>('landing');
   const [preferredAuthRole, setPreferredAuthRole] = useState<UserRole>('customer');
   const [postAuthPage, setPostAuthPage] = useState<AppPage | null>(null);
 
+  // Centralized live clock ticked every 60 seconds so Open/Closed statuses update automatically
+  const [nowTick, setNowTick] = useState<Date>(() => new Date());
+
+  useEffect(() => {
+    const timer = window.setInterval(() => {
+      setNowTick(new Date());
+    }, 60_000);
+    return () => window.clearInterval(timer);
+  }, []);
+
+  // Load shops from localStorage immediately on mount; only fall back to API seeds if localStorage is null
+  const [shops, setShops] = useState<Business[]>([]);
+  const [loadingShops, setLoadingShops] = useState<boolean>(true);
+
+  useEffect(() => {
+    let active = true;
+    const stored = loadShopsFromStorage();
+
+    if (stored !== null) {
+      const migrated = migrateLegacyStoredShops(stored);
+      // Sync recalculated ratings from any reviews saved in localStorage
+      const savedReviews = loadAllReviewsFromStorage();
+      const syncedShops = migrated.shops.map((shop) => {
+        const shopReviews = savedReviews.filter((r) => idsMatch(r.business_id, shop.id));
+        if (shopReviews.length === 0) return shop;
+        const stats = calculateShopRating(shopReviews);
+        return {
+          ...shop,
+          average_rating: stats.average_rating,
+          review_count: Math.max(shop.review_count || 0, stats.review_count),
+        };
+      });
+      setShops(syncedShops);
+      if (migrated.changed) {
+        saveShopsToStorage(syncedShops);
+      }
+      setLoadingShops(false);
+      return () => {
+        active = false;
+      };
+    }
+
+    setLoadingShops(true);
+    apiRequest<{ businesses: Business[] }>('/api/businesses')
+      .then((res) => {
+        if (!active) return;
+        setShops(res.businesses);
+        saveShopsToStorage(res.businesses);
+      })
+      .catch(() => {
+        if (active) setShops([]);
+      })
+      .finally(() => {
+        if (active) setLoadingShops(false);
+      });
+
+    return () => {
+      active = false;
+    };
+  }, []);
+
   // Search & shop modal handoff from Home Hero to Customer Portal
   const [customerInitialSearch, setCustomerInitialSearch] = useState('');
   const [customerInitialCategory, setCustomerInitialCategory] = useState('All');
-  const [customerInitialShopId, setCustomerInitialShopId] = useState<number | null>(null);
+  const [customerInitialShopId, setCustomerInitialShopId] = useState<ShopId | null>(null);
 
   // Auth state stored strictly in React memory
   const [user, setUser] = useState<AuthUser | null>(null);
   const [token, setToken] = useState<string | null>(null);
 
-  // Persistent Favorites state synced with SQLite
-  const [favoriteIds, setFavoriteIds] = useState<number[]>([]);
+  // Persistent Favorites state synced with SQLite (plus local fallback for locally registered shops)
+  const [favoriteIds, setFavoriteIds] = useState<ShopId[]>([]);
 
   // Persistent two-way notifications & live toast pop-up state
   const [notifications, setNotifications] = useState<Notification[]>([]);
@@ -47,6 +123,58 @@ export default function App() {
       setToastMessage(null);
     }, 5000);
   }, []);
+
+  // Shop mutation handlers that immediately update BOTH React state and localStorage
+  const handleShopCreated = useCallback(
+    (newShop: Business) => {
+      setShops((prev) => {
+        const next = [newShop, ...prev.filter((s) => !idsMatch(s.id, newShop.id))];
+        saveShopsToStorage(next);
+        return next;
+      });
+      showToast(`"${newShop.name}" has been registered and saved.`);
+    },
+    [showToast]
+  );
+
+  const handleShopUpdated = useCallback(
+    (updatedShop: Business) => {
+      setShops((prev) => {
+        const next = prev.map((s) => (idsMatch(s.id, updatedShop.id) ? updatedShop : s));
+        saveShopsToStorage(next);
+        return next;
+      });
+      showToast(`"${updatedShop.name}" details and hours updated.`);
+    },
+    [showToast]
+  );
+
+  const handleShopDeleted = useCallback(
+    (shopId: ShopId) => {
+      setShops((prev) => {
+        const next = prev.filter((s) => !idsMatch(s.id, shopId));
+        saveShopsToStorage(next);
+        return next;
+      });
+      showToast('Shop listing removed.');
+    },
+    [showToast]
+  );
+
+  const handleShopReviewUpdated = useCallback(
+    (businessId: ShopId, averageRating: number | null, reviewCount: number) => {
+      setShops((prev) => {
+        const next = prev.map((item) =>
+          idsMatch(item.id, businessId)
+            ? { ...item, average_rating: averageRating, review_count: reviewCount }
+            : item
+        );
+        saveShopsToStorage(next);
+        return next;
+      });
+    },
+    []
+  );
 
   const fetchNotifications = useCallback(
     async (announceNew: boolean) => {
@@ -103,28 +231,34 @@ export default function App() {
     return () => window.clearInterval(intervalId);
   }, [user, token, fetchNotifications]);
 
-  async function handleToggleFavorite(businessId: number) {
+  async function handleToggleFavorite(businessId: ShopId) {
     if (!user || !token) {
       showToast('Please sign in to save your favorite shops.');
       handleOpenAuthWithRole('customer', currentPage === 'auth' ? 'landing' : currentPage);
       return;
     }
 
-    const wasFavorited = favoriteIds.includes(businessId);
+    const wasFavorited = favoriteIds.some((favId) => idsMatch(favId, businessId));
     setFavoriteIds((prev) =>
-      wasFavorited ? prev.filter((id) => id !== businessId) : [...prev, businessId]
+      wasFavorited ? prev.filter((id) => !idsMatch(id, businessId)) : [...prev, businessId]
     );
 
     try {
-      await apiRequest(`/api/favorites/${businessId}`, {
+      await apiRequest(`/api/favorites/${encodeURIComponent(String(businessId))}`, {
         method: wasFavorited ? 'DELETE' : 'POST',
         token,
       });
       showToast(wasFavorited ? 'Removed from favorites.' : 'Saved to your favorites.');
-    } catch {
-      // Revert optimistic update on failure
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : '';
+      // Keep favorite toggle working cleanly for locally registered shops not yet in SQLite
+      if (/not found|invalid/i.test(msg)) {
+        showToast(wasFavorited ? 'Removed from favorites.' : 'Saved to your favorites.');
+        return;
+      }
+      // Revert optimistic update on genuine failure
       setFavoriteIds((prev) =>
-        wasFavorited ? [...prev, businessId] : prev.filter((id) => id !== businessId)
+        wasFavorited ? [...prev, businessId] : prev.filter((id) => !idsMatch(id, businessId))
       );
       showToast('Could not update favorites right now.');
     }
@@ -197,15 +331,14 @@ export default function App() {
     setCurrentPage('customer');
   }
 
-  function handleOpenShopFromHome(shopId: number) {
+  function handleOpenShopFromHome(shopId: ShopId) {
     setCustomerInitialSearch('');
     setCustomerInitialCategory('All');
     setCustomerInitialShopId(shopId);
     setCurrentPage('customer');
   }
 
-  function handleBookingSubmitted(businessName: string) {
-    showToast(`Service request sent to ${businessName}. The shop owner has been notified.`);
+  function handleBookingSubmitted() {
     fetchNotifications(false);
   }
 
@@ -223,6 +356,7 @@ export default function App() {
       <Navbar
         currentPage={currentPage}
         user={user}
+        nowTick={nowTick}
         notifications={notifications}
         unreadCount={unreadCount}
         onNavigate={(page) => {
@@ -242,6 +376,9 @@ export default function App() {
       <div className="flex-1">
         {currentPage === 'landing' && (
           <LandingPage
+            shops={shops}
+            loadingShops={loadingShops}
+            nowTick={nowTick}
             favoriteIds={favoriteIds}
             onToggleFavorite={handleToggleFavorite}
             onNavigate={(page) => setCurrentPage(page)}
@@ -259,8 +396,12 @@ export default function App() {
           <CustomerPortal
             user={user}
             token={token}
+            shops={shops}
+            loadingShops={loadingShops}
+            nowTick={nowTick}
             favoriteIds={favoriteIds}
             onToggleFavorite={handleToggleFavorite}
+            onReviewUpdated={handleShopReviewUpdated}
             initialSearch={customerInitialSearch}
             initialCategory={customerInitialCategory}
             initialShopId={customerInitialShopId}
@@ -274,6 +415,11 @@ export default function App() {
           <OwnerPortal
             user={user}
             token={token}
+            allShops={shops}
+            nowTick={nowTick}
+            onShopCreated={handleShopCreated}
+            onShopUpdated={handleShopUpdated}
+            onShopDeleted={handleShopDeleted}
             onRequireOwnerAuth={() => handleOpenAuthWithRole('owner', 'owner')}
             onStatusUpdated={handleOwnerStatusUpdated}
           />
