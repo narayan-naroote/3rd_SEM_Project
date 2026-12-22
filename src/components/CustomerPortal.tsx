@@ -4,6 +4,7 @@ import { apiRequest } from '../utils/api';
 import {
   loadBookingsFromStorage,
   mergeBookings,
+  updateBookingStatusInStorage,
   type RequestReceiptData,
 } from '../utils/bookingStorage';
 import { filterShopsClient, getShopById, idsMatch } from '../utils/shopStorage';
@@ -17,9 +18,12 @@ import {
   type AuthUser,
   type Booking,
   type Business,
+  type EmailDeliveryResult,
+  type Review,
   type ShopId,
 } from '../types/marketplace';
 import { BusinessDetailModal } from './BusinessDetailModal';
+import { CustomerDashboard, type CustomerDashboardSection } from './CustomerDashboard';
 import { OwnerAvatar } from './OwnerAvatar';
 import { RequestSuccessOverlay } from './RequestSuccessOverlay';
 import { SearchAutocomplete } from './SearchAutocomplete';
@@ -31,15 +35,20 @@ interface CustomerPortalProps {
   shops: Business[];
   loadingShops: boolean;
   nowTick: Date;
+  liveBookingEvent?: { seq: number; booking: Booking } | null;
   favoriteIds: ShopId[];
   onToggleFavorite: (businessId: ShopId) => void;
   onReviewUpdated: (businessId: ShopId, averageRating: number | null, reviewCount: number) => void;
   initialSearch?: string;
   initialCategory?: string;
   initialShopId?: ShopId | null;
+  initialMode?: 'browse' | 'dashboard';
+  onModeChange?: (mode: 'browse' | 'dashboard') => void;
   onClearInitialShopId?: () => void;
   onRequireCustomerAuth: () => void;
-  onBookingSubmitted?: (businessName: string) => void;
+  onProfileUpdated?: (updatedUser: AuthUser) => void;
+  onLogout?: () => void;
+  onBookingSubmitted?: (businessName: string, emailStatus?: EmailDeliveryResult) => void;
 }
 
 /**
@@ -55,35 +64,57 @@ export function CustomerPortal({
   shops,
   loadingShops,
   nowTick,
+  liveBookingEvent,
   favoriteIds,
   onToggleFavorite,
   onReviewUpdated,
   initialSearch = '',
   initialCategory = 'All',
   initialShopId = null,
+  initialMode = 'browse',
+  onModeChange,
   onClearInitialShopId,
   onRequireCustomerAuth,
+  onProfileUpdated,
+  onLogout,
   onBookingSubmitted,
 }: CustomerPortalProps) {
-  const [activeTab, setActiveTab] = useState<'browse' | 'requests'>('browse');
+  const [activeTab, setActiveTab] = useState<'browse' | 'dashboard'>(initialMode);
+  const [dashboardSection, setDashboardSection] = useState<CustomerDashboardSection>('overview');
   const [searchQuery, setSearchQuery] = useState(initialSearch);
   const [selectedCategory, setSelectedCategory] = useState(initialCategory || 'All');
   const [openNowOnly, setOpenNowOnly] = useState(false);
   const [favoritesOnly, setFavoritesOnly] = useState(false);
 
+  // Sync incoming mode when URL or App navigation changes
+  useEffect(() => {
+    setActiveTab(initialMode);
+  }, [initialMode]);
+
   // Sync incoming search or category when navigated from the Home page Hero search bar
   useEffect(() => {
-    setSearchQuery(initialSearch);
-    setSelectedCategory(initialCategory || 'All');
-    setActiveTab('browse');
+    if (initialSearch || (initialCategory && initialCategory !== 'All')) {
+      setSearchQuery(initialSearch);
+      setSelectedCategory(initialCategory || 'All');
+      setActiveTab('browse');
+      onModeChange?.('browse');
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [initialSearch, initialCategory]);
 
   const [bookings, setBookings] = useState<Booking[]>([]);
+  const [customerReviews, setCustomerReviews] = useState<Review[]>([]);
   const [loadingBookings, setLoadingBookings] = useState(false);
   const [bookingError, setBookingError] = useState<string | null>(null);
 
   const [selectedBusiness, setSelectedBusiness] = useState<Business | null>(null);
   const [successReceipt, setSuccessReceipt] = useState<RequestReceiptData | null>(null);
+
+  function switchTab(next: 'browse' | 'dashboard', nextSection?: CustomerDashboardSection) {
+    setActiveTab(next);
+    if (nextSection) setDashboardSection(nextSection);
+    onModeChange?.(next);
+  }
 
   const istClock = getCurrentIstTime(nowTick).formattedTime;
 
@@ -109,26 +140,31 @@ export function CustomerPortal({
   // Open a specific shop modal when navigated directly from Home shop card or autocomplete
   useEffect(() => {
     if (initialShopId) {
-      setActiveTab('browse');
+      switchTab('browse');
       openShopById(initialShopId);
       onClearInitialShopId?.();
     }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [initialShopId, openShopById, onClearInitialShopId]);
 
-  const fetchCustomerBookings = useCallback(async () => {
+  const fetchCustomerDashboardData = useCallback(async () => {
     if (!user || user.role !== 'customer' || !token) {
       setBookings([]);
+      setCustomerReviews([]);
       return;
     }
     const localBookings = loadBookingsFromStorage(user.id);
     setLoadingBookings(true);
     setBookingError(null);
     try {
-      const res = await apiRequest<{ bookings: Booking[] }>(
-        `/api/bookings/customer/${user.id}`,
-        { token }
-      );
-      setBookings(mergeBookings(res.bookings, localBookings));
+      const [bookingsRes, reviewsRes] = await Promise.all([
+        apiRequest<{ bookings: Booking[] }>(`/api/bookings/customer/${user.id}`, { token }),
+        apiRequest<{ reviews: Review[] }>('/api/reviews/mine', { token }).catch(() => ({
+          reviews: [] as Review[],
+        })),
+      ]);
+      setBookings(mergeBookings(bookingsRes.bookings, localBookings));
+      setCustomerReviews(reviewsRes.reviews);
     } catch (err) {
       if (localBookings.length > 0) {
         setBookings(localBookings);
@@ -141,10 +177,19 @@ export function CustomerPortal({
   }, [user, token]);
 
   useEffect(() => {
-    if (activeTab === 'requests') {
-      fetchCustomerBookings();
+    if (activeTab === 'dashboard') {
+      fetchCustomerDashboardData();
     }
-  }, [activeTab, fetchCustomerBookings]);
+  }, [activeTab, fetchCustomerDashboardData]);
+
+  // Apply live SSE booking status updates immediately without requiring a page refresh
+  useEffect(() => {
+    if (!liveBookingEvent || !user || user.role !== 'customer') return;
+    const incoming = liveBookingEvent.booking;
+    if (String(incoming.customer_id) !== String(user.id)) return;
+    updateBookingStatusInStorage(incoming.id, incoming.status);
+    setBookings((prev) => mergeBookings([incoming], prev));
+  }, [liveBookingEvent, user]);
 
   const filteredBusinesses = useMemo(
     () =>
@@ -186,14 +231,71 @@ export function CustomerPortal({
     searchQuery.trim() || selectedCategory !== 'All' || openNowOnly || favoritesOnly
   );
 
-  function getStatusBadgeClasses(status: Booking['status']): string {
-    if (status === 'Completed') {
-      return 'bg-emerald-50 text-emerald-700 border-emerald-200';
-    }
-    if (status === 'Accepted') {
-      return 'bg-blue-50 text-blue-700 border-blue-200';
-    }
-    return 'bg-amber-50 text-amber-800 border-amber-200';
+  // When signed in as a Customer viewing the dedicated Dashboard, render the full sidebar layout
+  if (activeTab === 'dashboard' && user && user.role === 'customer' && token) {
+    return (
+      <>
+        <CustomerDashboard
+          user={user}
+          token={token}
+          shops={shops}
+          bookings={bookings}
+          customerReviews={customerReviews}
+          loadingBookings={loadingBookings}
+          bookingError={bookingError}
+          nowTick={nowTick}
+          initialSection={dashboardSection}
+          onBrowseServices={() => switchTab('browse')}
+          onBookAgain={(bizId) => openShopById(bizId)}
+          onBookingCancelled={(updated) => {
+            updateBookingStatusInStorage(updated.id, updated.status);
+            setBookings((prev) => mergeBookings([updated], prev));
+          }}
+          onReviewSubmitted={(review, bizId, avg, count) => {
+            setCustomerReviews((prev) => [review, ...prev]);
+            handleReviewUpdated(bizId, avg, count);
+          }}
+          onProfileUpdated={(updatedUser) => onProfileUpdated?.(updatedUser)}
+          onLogout={() => onLogout?.()}
+        />
+
+        {selectedBusiness && (
+          <BusinessDetailModal
+            business={selectedBusiness}
+            allShops={shops}
+            user={user}
+            token={token}
+            nowTick={nowTick}
+            onClose={() => setSelectedBusiness(null)}
+            onRequireCustomerAuth={() => {
+              setSelectedBusiness(null);
+              onRequireCustomerAuth();
+            }}
+            onBookingCreated={(newBooking, receipt, emailStatus) => {
+              setBookings((prev) => mergeBookings([newBooking], prev));
+              setSelectedBusiness(null);
+              setSuccessReceipt(receipt);
+              onBookingSubmitted?.(newBooking.business_name || receipt.shopName, emailStatus);
+            }}
+            onReviewAdded={(avg, count) =>
+              handleReviewUpdated(selectedBusiness.id, avg, count)
+            }
+          />
+        )}
+
+        {successReceipt && (
+          <RequestSuccessOverlay
+            receipt={successReceipt}
+            autoCloseSeconds={12}
+            onDone={() => setSuccessReceipt(null)}
+            onViewRequests={() => {
+              setSuccessReceipt(null);
+              switchTab('dashboard', 'requests');
+            }}
+          />
+        )}
+      </>
+    );
   }
 
   return (
@@ -220,7 +322,7 @@ export function CustomerPortal({
           <div className="inline-flex items-center gap-1 p-1 bg-slate-100 rounded-lg">
             <button
               type="button"
-              onClick={() => setActiveTab('browse')}
+              onClick={() => switchTab('browse')}
               className={`px-3.5 py-1.5 text-sm font-medium rounded-md transition-colors whitespace-nowrap shrink-0 ${
                 activeTab === 'browse'
                   ? 'bg-white text-slate-900 shadow-sm'
@@ -231,14 +333,14 @@ export function CustomerPortal({
             </button>
             <button
               type="button"
-              onClick={() => setActiveTab('requests')}
+              onClick={() => switchTab('dashboard', 'overview')}
               className={`px-3.5 py-1.5 text-sm font-medium rounded-md transition-colors whitespace-nowrap shrink-0 ${
-                activeTab === 'requests'
+                activeTab === 'dashboard'
                   ? 'bg-white text-slate-900 shadow-sm'
                   : 'text-slate-600 hover:text-slate-900'
               }`}
             >
-              My Requests
+              My Dashboard
             </button>
           </div>
         </div>
@@ -385,7 +487,8 @@ export function CustomerPortal({
                 const statusSummary = getShopStatusSummary(
                   business.open_time,
                   business.close_time,
-                  nowTick
+                  nowTick,
+                  business.weekly_hours
                 );
                 const { isOpen, hoursLabel } = statusSummary;
                 const isFavorited = favoriteIds.some((favId) => idsMatch(favId, business.id));
@@ -428,20 +531,31 @@ export function CustomerPortal({
                       </div>
 
                       <div className="p-5 space-y-2.5">
-                        {/* Card Header: Title + Unified Live IST Open/Closed Timing Badge */}
+                        {/* Card Header: Title + Crisp Live IST OPEN NOW / CLOSED Badge */}
                         <div className="space-y-1.5">
                           <h2 className="text-base font-bold text-slate-900 leading-snug">
                             {business.name}
                           </h2>
-                          <span
-                            className={`inline-flex items-center px-2 py-0.5 rounded-md text-xs font-semibold border whitespace-nowrap tabular-nums ${
-                              isOpen
-                                ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
-                                : 'bg-red-50 text-red-700 border-red-200'
-                            }`}
-                          >
-                            {statusSummary.badgeLabel}
-                          </span>
+                          <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
+                            <span
+                              className={`inline-flex items-center gap-1.5 px-2 py-0.5 rounded-md text-[11px] font-bold tracking-wide border whitespace-nowrap ${
+                                isOpen
+                                  ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                                  : 'bg-red-50 text-red-700 border-red-200'
+                              }`}
+                            >
+                              <span
+                                className={`w-1.5 h-1.5 rounded-full ${
+                                  isOpen ? 'bg-emerald-600' : 'bg-red-600'
+                                }`}
+                                aria-hidden="true"
+                              />
+                              {statusSummary.badgeLabel}
+                            </span>
+                            <span className="text-xs text-slate-600 font-medium tabular-nums">
+                              {statusSummary.statusDetail}
+                            </span>
+                          </div>
                         </div>
 
                         {/* Metadata Line with Category, Area & Rating */}
@@ -509,96 +623,30 @@ export function CustomerPortal({
         </section>
       )}
 
-      {/* TAB 2: Customer's Submitted Requests */}
-      {activeTab === 'requests' && (
+      {/* TAB 2: Unauthenticated / Owner role guard for Customer Dashboard */}
+      {activeTab === 'dashboard' && (
         <section className="space-y-4">
-          {!user || user.role !== 'customer' ? (
-            <div className="bg-white border border-slate-200 rounded-xl p-8 text-center space-y-4">
-              <div className="space-y-1">
-                <h2 className="text-lg font-bold text-slate-900">
-                  Sign in as a Customer to view your requests
-                </h2>
-                <p className="text-sm text-slate-600">
-                  Your submitted service bookings and their live approval statuses appear here.
-                </p>
-              </div>
-              <button
-                type="button"
-                onClick={onRequireCustomerAuth}
-                className="px-5 py-2.5 text-sm font-semibold text-white bg-blue-700 hover:bg-blue-800 rounded-lg transition-colors"
-              >
-                Sign In / Register as Customer
-              </button>
-            </div>
-          ) : loadingBookings ? (
-            <div className="bg-white border border-slate-200 rounded-xl p-8 text-center text-sm text-slate-600">
-              Loading your requests...
-            </div>
-          ) : bookingError ? (
-            <div
-              role="alert"
-              className="p-4 text-sm text-red-800 bg-red-50 border border-red-200 rounded-lg"
-            >
-              {bookingError}
-            </div>
-          ) : bookings.length === 0 ? (
-            <div className="bg-white border border-slate-200 rounded-xl p-10 text-center space-y-3">
-              <p className="text-base font-semibold text-slate-900">No service requests yet</p>
-              <p className="text-sm text-slate-600">
-                Browse local businesses and submit your first booking request.
+          <div className="bg-white border border-slate-200 rounded-xl p-8 text-center space-y-4">
+            <div className="space-y-1">
+              <h2 className="text-lg font-bold text-slate-900">
+                {user?.role === 'owner'
+                  ? 'Customer Dashboard is for Customer Accounts'
+                  : 'Sign in as a Customer to access your dashboard'}
+              </h2>
+              <p className="text-sm text-slate-600 max-w-md mx-auto">
+                {user?.role === 'owner'
+                  ? 'You are currently signed in as a Business Owner. Switch to a Customer account to track personal bookings and reviews.'
+                  : 'Track active requests, review completed services, re-book providers, and manage your profile.'}
               </p>
-              <button
-                type="button"
-                onClick={() => setActiveTab('browse')}
-                className="px-4 py-2 text-sm font-semibold text-white bg-blue-700 hover:bg-blue-800 rounded-lg transition-colors"
-              >
-                Browse Services
-              </button>
             </div>
-          ) : (
-            <div className="bg-white border border-slate-200 rounded-xl shadow-sm overflow-hidden">
-              <div className="divide-y divide-slate-200">
-                {bookings.map((booking) => (
-                  <div
-                    key={booking.id}
-                    className="p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4"
-                  >
-                    <div className="space-y-1">
-                      <div className="flex flex-wrap items-center gap-2.5">
-                        <h3 className="text-base font-bold text-slate-900">
-                          {booking.business_name}
-                        </h3>
-                        <span
-                          className={`inline-flex items-center px-2 py-0.5 rounded-md text-xs font-semibold border ${getStatusBadgeClasses(
-                            booking.status
-                          )}`}
-                        >
-                          {booking.status}
-                        </span>
-                      </div>
-                      <p className="text-xs text-slate-500">
-                        {booking.business_category} <span aria-hidden="true">·</span>{' '}
-                        {booking.business_area} <span aria-hidden="true">·</span> Preferred date:{' '}
-                        <span className="text-slate-700 font-medium">{booking.preferred_date}</span>
-                      </p>
-                      <p className="text-sm text-slate-700 pt-1">{booking.message}</p>
-                    </div>
-
-                    <div className="text-xs text-slate-500 sm:text-right shrink-0 space-y-1">
-                      {booking.business_phone && (
-                        <p className="font-mono tabular-nums text-slate-700">
-                          {booking.business_phone}
-                        </p>
-                      )}
-                      <p className="tabular-nums">
-                        Requested {new Date(booking.created_at).toLocaleDateString('en-IN')}
-                      </p>
-                    </div>
-                  </div>
-                ))}
-              </div>
-            </div>
-          )}
+            <button
+              type="button"
+              onClick={onRequireCustomerAuth}
+              className="px-5 py-2.5 text-sm font-semibold text-white bg-blue-700 hover:bg-blue-800 rounded-lg transition-colors"
+            >
+              Sign In / Register as Customer
+            </button>
+          </div>
         </section>
       )}
 
@@ -615,11 +663,11 @@ export function CustomerPortal({
             setSelectedBusiness(null);
             onRequireCustomerAuth();
           }}
-          onBookingCreated={(newBooking, receipt) => {
+          onBookingCreated={(newBooking, receipt, emailStatus) => {
             setBookings((prev) => mergeBookings([newBooking], prev));
             setSelectedBusiness(null);
             setSuccessReceipt(receipt);
-            onBookingSubmitted?.(newBooking.business_name || receipt.shopName);
+            onBookingSubmitted?.(newBooking.business_name || receipt.shopName, emailStatus);
           }}
           onReviewAdded={(avg, count) =>
             handleReviewUpdated(selectedBusiness.id, avg, count)
@@ -637,7 +685,7 @@ export function CustomerPortal({
           }}
           onViewRequests={() => {
             setSuccessReceipt(null);
-            setActiveTab('requests');
+            switchTab('dashboard', 'requests');
           }}
         />
       )}

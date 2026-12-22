@@ -18,6 +18,7 @@ import {
   type AuthUser,
   type Booking,
   type Business,
+  type EmailDeliveryResult,
   type Review,
 } from '../types/marketplace';
 import { OwnerAvatar } from './OwnerAvatar';
@@ -31,7 +32,11 @@ interface BusinessDetailModalProps {
   nowTick?: Date;
   onClose: () => void;
   onRequireCustomerAuth: () => void;
-  onBookingCreated: (booking: Booking, receipt: RequestReceiptData) => void;
+  onBookingCreated: (
+    booking: Booking,
+    receipt: RequestReceiptData,
+    emailStatus?: EmailDeliveryResult
+  ) => void;
   onReviewAdded: (averageRating: number | null, reviewCount: number) => void;
 }
 
@@ -135,10 +140,13 @@ export function BusinessDetailModal({
     };
   }, [business, allShops]);
 
+  const [showWeeklyHours, setShowWeeklyHours] = useState(false);
+
   const statusSummary = getShopStatusSummary(
     liveBusiness.open_time,
     liveBusiness.close_time,
-    effectiveNow
+    effectiveNow,
+    liveBusiness.weekly_hours
   );
   const { isOpen, hoursLabel } = statusSummary;
 
@@ -171,19 +179,24 @@ export function BusinessDetailModal({
 
     try {
       let savedBooking: Booking;
+      let emailStatus: EmailDeliveryResult | undefined;
 
       try {
-        const res = await apiRequest<{ booking: Booking }>('/api/bookings', {
-          method: 'POST',
-          token,
-          body: {
-            business_id: matchedShop.id,
-            customer_name: trimmedName,
-            phone: trimmedPhone,
-            preferred_date: trimmedDate,
-            message: trimmedMessage,
-          },
-        });
+        const res = await apiRequest<{ booking: Booking; emailStatus?: EmailDeliveryResult }>(
+          '/api/bookings',
+          {
+            method: 'POST',
+            token,
+            body: {
+              business_id: matchedShop.id,
+              customer_name: trimmedName,
+              phone: trimmedPhone,
+              preferred_date: trimmedDate,
+              message: trimmedMessage,
+            },
+          }
+        );
+        emailStatus = res.emailStatus;
         savedBooking = {
           ...res.booking,
           business_id: res.booking.business_id ?? matchedShop.id,
@@ -243,7 +256,7 @@ export function BusinessDetailModal({
       setMessage('');
 
       // Trigger the full-screen PhonePe/Google Pay-style confirmation overlay
-      onBookingCreated(savedBooking, receipt);
+      onBookingCreated(savedBooking, receipt, emailStatus);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Could not submit booking request.');
     } finally {
@@ -377,12 +390,16 @@ export function BusinessDetailModal({
                 {liveBusiness.name}
               </h2>
               <span
-                className={`inline-flex items-center px-2.5 py-0.5 rounded-md text-xs font-semibold border whitespace-nowrap tabular-nums ${
+                className={`inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-md text-xs font-bold tracking-wide border whitespace-nowrap ${
                   isOpen
                     ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
                     : 'bg-red-50 text-red-700 border-red-200'
                 }`}
               >
+                <span
+                  className={`w-1.5 h-1.5 rounded-full ${isOpen ? 'bg-emerald-600' : 'bg-red-600'}`}
+                  aria-hidden="true"
+                />
                 {statusSummary.badgeLabel}
               </span>
             </div>
@@ -448,13 +465,57 @@ export function BusinessDetailModal({
               <div className="space-y-1">
                 <div className="flex items-center gap-1.5 text-slate-500 text-xs font-medium">
                   <Clock className="w-3.5 h-3.5" aria-hidden="true" />
-                  <span>Operating Hours</span>
+                  <span>Today ({statusSummary.todayDayLabel})</span>
                 </div>
                 <p className="text-slate-900 tabular-nums text-xs sm:text-sm font-medium">
                   {hoursLabel}
                 </p>
+                <p
+                  className={`text-xs font-medium ${
+                    isOpen ? 'text-emerald-700' : 'text-red-700'
+                  }`}
+                >
+                  {statusSummary.statusDetail}
+                </p>
+                <button
+                  type="button"
+                  onClick={() => setShowWeeklyHours((prev) => !prev)}
+                  className="text-xs font-semibold text-blue-700 hover:underline"
+                >
+                  {showWeeklyHours ? 'Hide weekly hours' : 'View weekly hours'}
+                </button>
               </div>
             </div>
+
+            {showWeeklyHours && (
+              <div className="bg-slate-50 border border-slate-200 rounded-lg p-4 space-y-2">
+                <p className="text-xs font-semibold text-slate-700">
+                  Weekly Operating Hours (IST)
+                </p>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-x-6 gap-y-1.5 text-xs">
+                  {statusSummary.weeklySchedule.map((row) => (
+                    <div
+                      key={row.dayKey}
+                      className={`flex items-center justify-between py-1 px-2 rounded ${
+                        row.isToday ? 'bg-blue-50 font-semibold text-blue-900' : 'text-slate-700'
+                      }`}
+                    >
+                      <span>
+                        {row.dayLabel}
+                        {row.isToday ? ' (Today)' : ''}
+                      </span>
+                      <span
+                        className={`tabular-nums ${
+                          row.closed ? 'text-red-700 font-medium' : ''
+                        }`}
+                      >
+                        {row.hoursText}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
           </div>
 
           {/* Request Service / Book Slot Section */}

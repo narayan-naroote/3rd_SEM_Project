@@ -7,15 +7,24 @@ import multer from 'multer';
 import { createServer as createViteServer } from 'vite';
 import { getDb } from './server/db.ts';
 import {
+  clearSessionCookie,
   createAuthToken,
   hashPassword,
   requireAuth,
   requireRole,
+  revokeAuthToken,
+  setSessionCookie,
+  validatePasswordStrength,
   verifyPassword,
   type AuthenticatedRequest,
 } from './server/auth.ts';
 import { sendBookingCreatedEmail, sendBookingStatusEmail } from './server/email.ts';
-import { isBusinessOpenInIst } from './src/utils/timeIst.ts';
+import {
+  broadcastRealtimeEvent,
+  emitRealtimeEvent,
+  registerRealtimeClient,
+} from './server/realtime.ts';
+import { isBusinessOpenInIst, parseWeeklyHours } from './src/utils/timeIst.ts';
 import {
   pickFallbackOwnerAvatar,
   pickFallbackShopImage,
@@ -24,6 +33,8 @@ import {
   type AuthUser,
   type BookingStatus,
   type Business,
+  type Notification,
+  type NotificationType,
   type UserRole,
 } from './src/types/marketplace.ts';
 
@@ -33,8 +44,14 @@ dotenv.config();
 
 const PORT = Number(process.env.PORT) || 3000;
 const TIME_24H_REGEX = /^([01]\d|2[0-3]):([0-5]\d)$/;
-const EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
-const VALID_BOOKING_STATUSES: BookingStatus[] = ['Pending', 'Accepted', 'Completed'];
+const EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/;
+const VALID_BOOKING_STATUSES: BookingStatus[] = [
+  'Pending',
+  'Accepted',
+  'Rejected',
+  'Completed',
+  'Cancelled',
+];
 
 // Ensure local /uploads directory exists for Multer image uploads
 const uploadsDir = path.resolve(process.cwd(), 'uploads');
@@ -101,6 +118,61 @@ function handleBusinessImageUpload(req: Request, res: Response, next: NextFuncti
   });
 }
 
+// Dedicated uploader for Owner Profile Picture / Business Logo (max 2 MB, JPG/PNG/WebP only)
+const PROFILE_ALLOWED_MIME: Record<string, string> = {
+  'image/jpeg': '.jpg',
+  'image/jpg': '.jpg',
+  'image/png': '.png',
+  'image/webp': '.webp',
+};
+
+const profileAvatarUpload = multer({
+  storage: multer.diskStorage({
+    destination: (_req, _file, cb) => cb(null, uploadsDir),
+    filename: (_req, file, cb) => {
+      const ext = PROFILE_ALLOWED_MIME[file.mimetype] || '.jpg';
+      cb(null, `owner-${crypto.randomUUID()}${ext}`);
+    },
+  }),
+  limits: {
+    fileSize: 2 * 1024 * 1024, // 2 MB strict limit
+    files: 1,
+  },
+  fileFilter: (_req, file, cb) => {
+    if (!PROFILE_ALLOWED_MIME[file.mimetype]) {
+      cb(new Error('Only JPG, PNG, or WebP images are allowed (max 2 MB).'));
+      return;
+    }
+    cb(null, true);
+  },
+});
+
+function handleOwnerProfileUpload(req: Request, res: Response, next: NextFunction): void {
+  const contentType = req.headers['content-type'] || '';
+  if (!contentType.includes('multipart/form-data')) {
+    next();
+    return;
+  }
+
+  profileAvatarUpload.single('profile_image')(req, res, (err: unknown) => {
+    if (err) {
+      const isSizeError =
+        typeof err === 'object' &&
+        err !== null &&
+        'code' in err &&
+        (err as { code?: string }).code === 'LIMIT_FILE_SIZE';
+      const message = isSizeError
+        ? 'Profile picture must be 2 MB or smaller.'
+        : err instanceof Error
+          ? err.message
+          : 'Invalid profile picture upload.';
+      res.status(400).json({ error: message });
+      return;
+    }
+    next();
+  });
+}
+
 const BUSINESS_WITH_RATINGS_SELECT = `
   SELECT
     b.*,
@@ -121,6 +193,7 @@ async function startServer() {
   const db = getDb();
 
   const app = express();
+  app.set('trust proxy', 1);
   app.use(express.json({ limit: '1mb' }));
 
   // Serve uploaded shop and owner profile images statically
@@ -134,50 +207,77 @@ async function startServer() {
    * POST /api/auth/register
    * Registers a new customer or business owner account and returns a Bearer token.
    */
-  app.post('/api/auth/register', (req, res) => {
+  app.post('/api/auth/register', handleOwnerProfileUpload, (req, res) => {
     const { name, email, password, role } = req.body ?? {};
+    const uploadedFile = req.file as Express.Multer.File | undefined;
+
+    const cleanupUploadedFile = () => {
+      if (uploadedFile && uploadedFile.path && fs.existsSync(uploadedFile.path)) {
+        try {
+          fs.unlinkSync(uploadedFile.path);
+        } catch {
+          // ignore cleanup failure
+        }
+      }
+    };
 
     if (!isNonEmptyString(name, 100)) {
+      cleanupUploadedFile();
       res.status(400).json({ error: 'Full name is required (max 100 characters).' });
       return;
     }
     if (typeof email !== 'string' || !EMAIL_REGEX.test(email.trim().toLowerCase())) {
-      res.status(400).json({ error: 'Please enter a valid email address.' });
+      cleanupUploadedFile();
+      res.status(400).json({ error: 'Please enter a valid email address (e.g. name@example.com).' });
       return;
     }
-    if (typeof password !== 'string' || password.length < 6 || password.length > 128) {
-      res.status(400).json({ error: 'Password must be between 6 and 128 characters.' });
+    const passwordError = validatePasswordStrength(password);
+    if (passwordError) {
+      cleanupUploadedFile();
+      res.status(400).json({ error: passwordError });
       return;
     }
     const validRole: UserRole | null = role === 'customer' || role === 'owner' ? role : null;
     if (!validRole) {
+      cleanupUploadedFile();
       res.status(400).json({ error: 'Role must be either "customer" or "owner".' });
       return;
     }
 
     const normalizedEmail = email.trim().toLowerCase();
     const existing = db
-      .prepare('SELECT id FROM users WHERE email = ?')
+      .prepare('SELECT id FROM users WHERE LOWER(email) = ?')
       .get(normalizedEmail) as { id: number } | undefined;
 
     if (existing) {
-      res.status(409).json({ error: 'An account with this email already exists.' });
+      cleanupUploadedFile();
+      res.status(409).json({
+        code: 'EMAIL_EXISTS',
+        error: 'An account with this email already exists. Please sign in instead.',
+      });
       return;
     }
 
     const passwordHash = hashPassword(password);
     const createdAt = new Date().toISOString();
+    const profileImage = uploadedFile
+      ? `/uploads/${uploadedFile.filename}`
+      : validRole === 'owner'
+        ? DEFAULT_OWNER_AVATAR
+        : '';
 
     const result = db
       .prepare(
-        'INSERT INTO users (name, email, password_hash, role, profile_image, created_at) VALUES (?, ?, ?, ?, ?, ?)'
+        'INSERT INTO users (name, email, password_hash, role, phone, address, profile_image, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)'
       )
       .run(
         name.trim(),
         normalizedEmail,
         passwordHash,
         validRole,
-        DEFAULT_OWNER_AVATAR,
+        '',
+        '',
+        profileImage,
         createdAt
       );
 
@@ -186,27 +286,42 @@ async function startServer() {
       name: name.trim(),
       email: normalizedEmail,
       role: validRole,
-      profile_image: DEFAULT_OWNER_AVATAR,
+      phone: '',
+      address: '',
+      profile_image: profileImage,
     };
 
     const token = createAuthToken(user);
+    setSessionCookie(res, token, req);
     res.status(201).json({ token, user });
   });
 
   /**
    * POST /api/auth/login
-   * Authenticates an existing user and returns a Bearer token.
+   * Authenticates an existing user, normalizes email, verifies scrypt hash,
+   * returns distinct error codes for EMAIL_NOT_FOUND vs WRONG_PASSWORD,
+   * and persists a hashed session in SQLite + HttpOnly cookie.
    */
   app.post('/api/auth/login', (req, res) => {
     const { email, password } = req.body ?? {};
-    if (typeof email !== 'string' || typeof password !== 'string') {
-      res.status(400).json({ error: 'Email and password are required.' });
+    if (typeof email !== 'string' || typeof password !== 'string' || !email.trim() || !password) {
+      res.status(400).json({ error: 'Please enter both your email address and password.' });
       return;
     }
 
     const normalizedEmail = email.trim().toLowerCase();
+    if (!EMAIL_REGEX.test(normalizedEmail)) {
+      res.status(400).json({
+        code: 'INVALID_EMAIL',
+        error: 'Please enter a valid email address.',
+      });
+      return;
+    }
+
     const row = db
-      .prepare('SELECT id, name, email, password_hash, role, profile_image FROM users WHERE email = ?')
+      .prepare(
+        'SELECT id, name, email, password_hash, role, phone, address, profile_image FROM users WHERE LOWER(TRIM(email)) = ?'
+      )
       .get(normalizedEmail) as
       | {
           id: number;
@@ -214,12 +329,25 @@ async function startServer() {
           email: string;
           password_hash: string;
           role: UserRole;
+          phone: string | null;
+          address: string | null;
           profile_image: string;
         }
       | undefined;
 
-    if (!row || !verifyPassword(password, row.password_hash)) {
-      res.status(401).json({ error: 'Invalid email or password.' });
+    if (!row) {
+      res.status(401).json({
+        code: 'EMAIL_NOT_FOUND',
+        error: 'No account found with this email address. Please check the spelling or create an account.',
+      });
+      return;
+    }
+
+    if (!verifyPassword(password, row.password_hash)) {
+      res.status(401).json({
+        code: 'WRONG_PASSWORD',
+        error: 'Incorrect password for this account. Please try again.',
+      });
       return;
     }
 
@@ -228,18 +356,309 @@ async function startServer() {
       name: row.name,
       email: row.email,
       role: row.role,
+      phone: row.phone || '',
+      address: row.address || '',
       profile_image: row.profile_image,
     };
     const token = createAuthToken(user);
+    setSessionCookie(res, token, req);
     res.json({ token, user });
   });
 
   /**
+   * POST /api/auth/logout
+   * Revokes the active session token in SQLite and clears the session cookie.
+   */
+  app.post('/api/auth/logout', requireAuth, (req: AuthenticatedRequest, res) => {
+    if (req.authToken) {
+      revokeAuthToken(req.authToken);
+    }
+    clearSessionCookie(res, req);
+    res.json({ loggedOut: true });
+  });
+
+  /**
    * GET /api/auth/me
-   * Returns the authenticated user associated with the Bearer token.
+   * Returns the authenticated user associated with the persistent session cookie or Bearer token.
    */
   app.get('/api/auth/me', requireAuth, (req: AuthenticatedRequest, res) => {
-    res.json({ user: req.user });
+    res.json({ user: req.user, token: req.authToken });
+  });
+
+  /**
+   * PUT /api/auth/profile
+   * Updates the authenticated user's name, email, phone number, and default address.
+   */
+  app.put('/api/auth/profile', requireAuth, (req: AuthenticatedRequest, res) => {
+    const { name, email, phone, address } = req.body ?? {};
+    if (!isNonEmptyString(name, 100)) {
+      res.status(400).json({ error: 'Full name is required (max 100 characters).' });
+      return;
+    }
+    if (typeof email !== 'string' || !EMAIL_REGEX.test(email.trim().toLowerCase())) {
+      res.status(400).json({ error: 'Please enter a valid email address.' });
+      return;
+    }
+    const cleanPhone = typeof phone === 'string' ? phone.trim() : '';
+    if (cleanPhone.length > 30) {
+      res.status(400).json({ error: 'Phone number must be 30 characters or fewer.' });
+      return;
+    }
+    const cleanAddress = typeof address === 'string' ? address.trim() : '';
+    if (cleanAddress.length > 250) {
+      res.status(400).json({ error: 'Address must be 250 characters or fewer.' });
+      return;
+    }
+
+    const normalizedEmail = email.trim().toLowerCase();
+    const conflict = db
+      .prepare('SELECT id FROM users WHERE LOWER(email) = ? AND id != ?')
+      .get(normalizedEmail, req.user!.id) as { id: number } | undefined;
+
+    if (conflict) {
+      res.status(409).json({ error: 'That email address is already used by another account.' });
+      return;
+    }
+
+    db.prepare(
+      'UPDATE users SET name = ?, email = ?, phone = ?, address = ? WHERE id = ?'
+    ).run(name.trim(), normalizedEmail, cleanPhone, cleanAddress, req.user!.id);
+
+    const updatedUser: AuthUser = {
+      ...req.user!,
+      name: name.trim(),
+      email: normalizedEmail,
+      phone: cleanPhone,
+      address: cleanAddress,
+    };
+
+    res.json({ user: updatedUser });
+  });
+
+  /**
+   * GET /api/owner/profile
+   * Returns the authenticated owner's account profile and primary business listing (if any).
+   */
+  app.get(
+    '/api/owner/profile',
+    requireAuth,
+    requireRole('owner'),
+    (req: AuthenticatedRequest, res) => {
+      const primaryRaw = db
+        .prepare(
+          `${BUSINESS_WITH_RATINGS_SELECT}
+           WHERE b.owner_id = ?
+           GROUP BY b.id
+           ORDER BY b.id ASC
+           LIMIT 1`
+        )
+        .get(req.user!.id) as Record<string, unknown> | undefined;
+
+      res.json({
+        user: req.user,
+        business: primaryRaw
+          ? {
+              ...primaryRaw,
+              weekly_hours: parseWeeklyHours(primaryRaw.weekly_hours),
+            }
+          : null,
+      });
+    }
+  );
+
+  /**
+   * PUT /api/owner/profile
+   * Permanently updates the owner's personal profile, avatar/logo (max 2MB JPG/PNG/WebP),
+   * and primary business details (email remains read-only). Broadcasts business_updated live.
+   */
+  app.put(
+    '/api/owner/profile',
+    requireAuth,
+    requireRole('owner'),
+    handleOwnerProfileUpload,
+    (req: AuthenticatedRequest, res) => {
+      const {
+        owner_name,
+        business_name,
+        category,
+        phone,
+        area,
+        description,
+        open_time,
+        close_time,
+        business_id,
+      } = req.body ?? {};
+
+      if (!isNonEmptyString(owner_name, 100)) {
+        res.status(400).json({ error: 'Owner full name is required (max 100 characters).' });
+        return;
+      }
+
+      const cleanPhone = typeof phone === 'string' ? phone.trim() : '';
+      const cleanArea = typeof area === 'string' ? area.trim() : '';
+      const cleanBusinessName = typeof business_name === 'string' ? business_name.trim() : '';
+      const cleanCategory = typeof category === 'string' ? category.trim() : '';
+      const cleanDescription = typeof description === 'string' ? description.trim() : '';
+      const cleanOpen =
+        typeof open_time === 'string' && TIME_24H_REGEX.test(open_time.trim())
+          ? open_time.trim()
+          : '09:00';
+      const cleanClose =
+        typeof close_time === 'string' && TIME_24H_REGEX.test(close_time.trim())
+          ? close_time.trim()
+          : '20:00';
+
+      if (cleanPhone.length > 30) {
+        res.status(400).json({ error: 'Phone number must be 30 characters or fewer.' });
+        return;
+      }
+      if (cleanArea.length > 200) {
+        res.status(400).json({ error: 'Address / service area must be 200 characters or fewer.' });
+        return;
+      }
+      if (cleanBusinessName.length > 120) {
+        res.status(400).json({ error: 'Business name must be 120 characters or fewer.' });
+        return;
+      }
+      if (cleanDescription.length > 600) {
+        res.status(400).json({ error: 'Short bio / description must be 600 characters or fewer.' });
+        return;
+      }
+
+      const uploadedFile = req.file as Express.Multer.File | undefined;
+      const nextAvatar = uploadedFile
+        ? `/uploads/${uploadedFile.filename}`
+        : req.user!.profile_image || DEFAULT_OWNER_AVATAR;
+
+      // Update owner user record (email is intentionally read-only)
+      db.prepare(
+        'UPDATE users SET name = ?, phone = ?, address = ?, profile_image = ? WHERE id = ?'
+      ).run(owner_name.trim(), cleanPhone, cleanArea, nextAvatar, req.user!.id);
+
+      let updatedBusiness: Record<string, unknown> | null = null;
+      const parsedBizId = business_id ? Number.parseInt(String(business_id), 10) : NaN;
+      const targetBiz = Number.isInteger(parsedBizId) && parsedBizId > 0
+        ? (db
+            .prepare('SELECT id, owner_id FROM businesses WHERE id = ? AND owner_id = ?')
+            .get(parsedBizId, req.user!.id) as { id: number; owner_id: number } | undefined)
+        : (db
+            .prepare('SELECT id, owner_id FROM businesses WHERE owner_id = ? ORDER BY id ASC LIMIT 1')
+            .get(req.user!.id) as { id: number; owner_id: number } | undefined);
+
+      if (targetBiz) {
+        db.prepare(
+          `UPDATE businesses
+           SET name = COALESCE(NULLIF(?, ''), name),
+               category = COALESCE(NULLIF(?, ''), category),
+               phone = COALESCE(NULLIF(?, ''), phone),
+               area = COALESCE(NULLIF(?, ''), area),
+               description = COALESCE(NULLIF(?, ''), description),
+               open_time = ?,
+               close_time = ?,
+               owner_display_name = ?,
+               owner_profile_image = ?
+           WHERE id = ? AND owner_id = ?`
+        ).run(
+          cleanBusinessName,
+          cleanCategory,
+          cleanPhone,
+          cleanArea,
+          cleanDescription,
+          cleanOpen,
+          cleanClose,
+          owner_name.trim(),
+          nextAvatar,
+          targetBiz.id,
+          req.user!.id
+        );
+
+        const rawUpdated = db
+          .prepare(`${BUSINESS_WITH_RATINGS_SELECT} WHERE b.id = ? GROUP BY b.id`)
+          .get(targetBiz.id) as Record<string, unknown> | undefined;
+        if (rawUpdated) {
+          updatedBusiness = {
+            ...rawUpdated,
+            weekly_hours: parseWeeklyHours(rawUpdated.weekly_hours),
+          };
+          broadcastRealtimeEvent({ type: 'business_updated', business: updatedBusiness });
+        }
+      } else if (cleanBusinessName && cleanCategory && cleanPhone && cleanArea && cleanDescription) {
+        // Owner has no shop yet — create their public listing immediately with their profile picture
+        const existingMedia = db
+          .prepare('SELECT shop_image FROM businesses')
+          .all() as Array<{ shop_image: string }>;
+        const fallbackShopImage = pickFallbackShopImage(
+          cleanCategory,
+          existingMedia.map((r) => r.shop_image)
+        );
+        const inserted = db
+          .prepare(
+            `INSERT INTO businesses (
+              owner_id, name, category, area, phone, description, open_time, close_time, shop_image, owner_profile_image, owner_display_name, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+          )
+          .run(
+            req.user!.id,
+            cleanBusinessName,
+            cleanCategory,
+            cleanArea,
+            cleanPhone,
+            cleanDescription,
+            cleanOpen,
+            cleanClose,
+            fallbackShopImage,
+            nextAvatar,
+            owner_name.trim(),
+            new Date().toISOString()
+          );
+        const rawCreated = db
+          .prepare(`${BUSINESS_WITH_RATINGS_SELECT} WHERE b.id = ? GROUP BY b.id`)
+          .get(Number(inserted.lastInsertRowid)) as Record<string, unknown> | undefined;
+        if (rawCreated) {
+          updatedBusiness = {
+            ...rawCreated,
+            weekly_hours: parseWeeklyHours(rawCreated.weekly_hours),
+          };
+          broadcastRealtimeEvent({ type: 'business_updated', business: updatedBusiness });
+        }
+      }
+
+      const updatedUser: AuthUser = {
+        ...req.user!,
+        name: owner_name.trim(),
+        phone: cleanPhone,
+        address: cleanArea,
+        profile_image: nextAvatar,
+      };
+
+      res.json({
+        user: updatedUser,
+        business: updatedBusiness,
+        message: 'Profile updated successfully',
+      });
+    }
+  );
+
+  /**
+   * GET /api/events/stream
+   * Authenticated Server-Sent Events stream delivering real-time notifications
+   * and live booking status updates to the logged-in customer or owner.
+   */
+  app.get('/api/events/stream', requireAuth, (req: AuthenticatedRequest, res) => {
+    res.setHeader('Content-Type', 'text/event-stream');
+    res.setHeader('Cache-Control', 'no-cache, no-transform');
+    res.setHeader('Connection', 'keep-alive');
+    res.setHeader('X-Accel-Buffering', 'no');
+    res.flushHeaders?.();
+
+    const userId = req.user!.id;
+    const unsubscribe = registerRealtimeClient(userId, res);
+
+    res.write(`data: ${JSON.stringify({ type: 'connected', userId })}\n\n`);
+
+    req.on('close', () => {
+      unsubscribe();
+    });
   });
 
   // =========================================================================
@@ -272,12 +691,17 @@ async function startServer() {
 
     sql += ` GROUP BY b.id ORDER BY b.id ASC`;
 
-    let businesses = db.prepare(sql).all(...params) as unknown as Business[];
+    let businesses = (db.prepare(sql).all(...params) as Array<Record<string, unknown>>).map(
+      (row) => ({
+        ...row,
+        weekly_hours: parseWeeklyHours(row.weekly_hours),
+      })
+    ) as unknown as Business[];
 
     if (openNow) {
       const now = new Date();
       businesses = businesses.filter((biz) =>
-        isBusinessOpenInIst(biz.open_time, biz.close_time, now)
+        isBusinessOpenInIst(biz.open_time, biz.close_time, now, biz.weekly_hours)
       );
     }
 
@@ -293,14 +717,19 @@ async function startServer() {
     requireAuth,
     requireRole('owner'),
     (req: AuthenticatedRequest, res) => {
-      const businesses = db
-        .prepare(
-          `${BUSINESS_WITH_RATINGS_SELECT}
-           WHERE b.owner_id = ?
-           GROUP BY b.id
-           ORDER BY b.id DESC`
-        )
-        .all(req.user!.id);
+      const businesses = (
+        db
+          .prepare(
+            `${BUSINESS_WITH_RATINGS_SELECT}
+             WHERE b.owner_id = ?
+             GROUP BY b.id
+             ORDER BY b.id DESC`
+          )
+          .all(req.user!.id) as Array<Record<string, unknown>>
+      ).map((row) => ({
+        ...row,
+        weekly_hours: parseWeeklyHours(row.weekly_hours),
+      }));
 
       res.json({ businesses });
     }
@@ -329,24 +758,31 @@ async function startServer() {
       )
       .all(pattern) as Array<{ category: string }>;
 
-    const shops = db
-      .prepare(
-        `SELECT id, name, category, area, open_time, close_time
-         FROM businesses
-         WHERE LOWER(name) LIKE ?
-            OR LOWER(category) LIKE ?
-            OR LOWER(description) LIKE ?
-            OR LOWER(area) LIKE ?
-         ORDER BY
-           CASE
-             WHEN LOWER(name) LIKE ? THEN 0
-             WHEN LOWER(category) LIKE ? THEN 1
-             ELSE 2
-           END,
-           name ASC
-         LIMIT 8`
-      )
-      .all(pattern, pattern, pattern, pattern, `${q.toLowerCase()}%`, `${q.toLowerCase()}%`);
+    const shops = (
+      db
+        .prepare(
+          `SELECT id, name, category, area, open_time, close_time, weekly_hours
+           FROM businesses
+           WHERE LOWER(name) LIKE ?
+              OR LOWER(category) LIKE ?
+              OR LOWER(description) LIKE ?
+              OR LOWER(area) LIKE ?
+           ORDER BY
+             CASE
+               WHEN LOWER(name) LIKE ? THEN 0
+               WHEN LOWER(category) LIKE ? THEN 1
+               ELSE 2
+             END,
+             name ASC
+           LIMIT 8`
+        )
+        .all(pattern, pattern, pattern, pattern, `${q.toLowerCase()}%`, `${q.toLowerCase()}%`) as Array<
+        Record<string, unknown>
+      >
+    ).map((row) => ({
+      ...row,
+      weekly_hours: parseWeeklyHours(row.weekly_hours),
+    }));
 
     res.json({
       categories: categoryRows.map((r) => r.category),
@@ -365,16 +801,21 @@ async function startServer() {
       return;
     }
 
-    const business = db
+    const rawBusiness = db
       .prepare(`${BUSINESS_WITH_RATINGS_SELECT} WHERE b.id = ? GROUP BY b.id`)
-      .get(businessId);
+      .get(businessId) as Record<string, unknown> | undefined;
 
-    if (!business) {
+    if (!rawBusiness) {
       res.status(404).json({ error: 'Business not found.' });
       return;
     }
 
-    res.json({ business });
+    res.json({
+      business: {
+        ...rawBusiness,
+        weekly_hours: parseWeeklyHours(rawBusiness.weekly_hours),
+      },
+    });
   });
 
   /**
@@ -448,12 +889,15 @@ async function startServer() {
         );
       }
 
+      const parsedWeeklyHours = parseWeeklyHours(req.body?.weekly_hours);
+      const weeklyHoursJson = parsedWeeklyHours ? JSON.stringify(parsedWeeklyHours) : null;
+
       const createdAt = new Date().toISOString();
       const result = db
         .prepare(
           `INSERT INTO businesses (
-            owner_id, name, category, area, phone, description, open_time, close_time, shop_image, owner_profile_image, owner_display_name, created_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+            owner_id, name, category, area, phone, description, open_time, close_time, weekly_hours, shop_image, owner_profile_image, owner_display_name, created_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
         )
         .run(
           req.user!.id,
@@ -464,16 +908,22 @@ async function startServer() {
           description.trim(),
           openTime,
           closeTime,
+          weeklyHoursJson,
           shopImagePath,
           ownerAvatarPath,
           req.user!.name,
           createdAt
         );
 
-      const created = db
+      const createdRaw = db
         .prepare(`${BUSINESS_WITH_RATINGS_SELECT} WHERE b.id = ? GROUP BY b.id`)
-        .get(Number(result.lastInsertRowid));
+        .get(Number(result.lastInsertRowid)) as Record<string, unknown>;
+      const created = {
+        ...createdRaw,
+        weekly_hours: parseWeeklyHours(createdRaw.weekly_hours),
+      };
 
+      broadcastRealtimeEvent({ type: 'business_updated', business: created });
       res.status(201).json({ business: created });
     }
   );
@@ -550,29 +1000,66 @@ async function startServer() {
         );
       }
 
-      db.prepare(
-        `UPDATE businesses
-         SET name = ?, category = ?, area = ?, phone = ?, description = ?,
-             open_time = ?, close_time = ?, shop_image = ?, owner_profile_image = ?
-         WHERE id = ? AND owner_id = ?`
-      ).run(
-        name.trim(),
-        category.trim(),
-        area.trim(),
-        phone.trim(),
-        description.trim(),
-        open_time.trim(),
-        close_time.trim(),
-        shopImagePath,
-        ownerAvatarPath,
-        businessId,
-        req.user!.id
-      );
+      const hasWeeklyHoursField =
+        req.body !== undefined && Object.prototype.hasOwnProperty.call(req.body, 'weekly_hours');
+      const parsedWeeklyHours = hasWeeklyHoursField ? parseWeeklyHours(req.body.weekly_hours) : undefined;
+      const weeklyHoursJson =
+        parsedWeeklyHours === undefined
+          ? undefined
+          : parsedWeeklyHours
+            ? JSON.stringify(parsedWeeklyHours)
+            : null;
 
-      const updated = db
+      if (weeklyHoursJson !== undefined) {
+        db.prepare(
+          `UPDATE businesses
+           SET name = ?, category = ?, area = ?, phone = ?, description = ?,
+               open_time = ?, close_time = ?, weekly_hours = ?, shop_image = ?, owner_profile_image = ?
+           WHERE id = ? AND owner_id = ?`
+        ).run(
+          name.trim(),
+          category.trim(),
+          area.trim(),
+          phone.trim(),
+          description.trim(),
+          open_time.trim(),
+          close_time.trim(),
+          weeklyHoursJson,
+          shopImagePath,
+          ownerAvatarPath,
+          businessId,
+          req.user!.id
+        );
+      } else {
+        db.prepare(
+          `UPDATE businesses
+           SET name = ?, category = ?, area = ?, phone = ?, description = ?,
+               open_time = ?, close_time = ?, shop_image = ?, owner_profile_image = ?
+           WHERE id = ? AND owner_id = ?`
+        ).run(
+          name.trim(),
+          category.trim(),
+          area.trim(),
+          phone.trim(),
+          description.trim(),
+          open_time.trim(),
+          close_time.trim(),
+          shopImagePath,
+          ownerAvatarPath,
+          businessId,
+          req.user!.id
+        );
+      }
+
+      const updatedRaw = db
         .prepare(`${BUSINESS_WITH_RATINGS_SELECT} WHERE b.id = ? GROUP BY b.id`)
-        .get(businessId);
+        .get(businessId) as Record<string, unknown>;
+      const updated = {
+        ...updatedRaw,
+        weekly_hours: parseWeeklyHours(updatedRaw.weekly_hours),
+      };
 
+      broadcastRealtimeEvent({ type: 'business_updated', business: updated });
       res.json({ business: updated });
     }
   );
@@ -639,6 +1126,27 @@ async function startServer() {
 
     res.json({ reviews });
   });
+
+  /**
+   * GET /api/reviews/mine
+   * Returns all reviews submitted by the currently authenticated customer.
+   */
+  app.get(
+    '/api/reviews/mine',
+    requireAuth,
+    requireRole('customer'),
+    (req: AuthenticatedRequest, res) => {
+      const reviews = db
+        .prepare(
+          `SELECT id, business_id, customer_id, customer_name, rating, comment, created_at
+           FROM reviews
+           WHERE customer_id = ?
+           ORDER BY id DESC`
+        )
+        .all(req.user!.id);
+      res.json({ reviews });
+    }
+  );
 
   /**
    * POST /api/businesses/:id/reviews
@@ -720,7 +1228,7 @@ async function startServer() {
     '/api/bookings',
     requireAuth,
     requireRole('customer'),
-    (req: AuthenticatedRequest, res) => {
+    async (req: AuthenticatedRequest, res) => {
       const { business_id, customer_name, phone, preferred_date, message } = req.body ?? {};
 
       const businessId = Number(business_id);
@@ -759,43 +1267,51 @@ async function startServer() {
       const result = db
         .prepare(
           `INSERT INTO bookings (
-            business_id, customer_id, customer_name, phone, preferred_date, message, status, created_at
-          ) VALUES (?, ?, ?, ?, ?, ?, 'Pending', ?)`
+            business_id, customer_id, customer_name, customer_email, phone, preferred_date, message, status, created_at, updated_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, 'Pending', ?, ?)`
         )
         .run(
           businessId,
           req.user!.id,
           customer_name.trim(),
+          req.user!.email,
           phone.trim(),
           preferred_date.trim(),
           message.trim(),
+          createdAt,
           createdAt
         );
 
       const newBookingId = Number(result.lastInsertRowid);
 
-      // Automatically notify the shop owner in SQLite
-      const ownerNotificationMessage = `You have a new service request from ${customer_name.trim()} for ${business.name}.`;
-      db.prepare(
-        `INSERT INTO notifications (user_id, booking_id, message, is_read, created_at)
-         VALUES (?, ?, ?, 0, ?)`
-      ).run(business.owner_id, newBookingId, ownerNotificationMessage, createdAt);
+      // Persist owner notification in SQLite with title & type
+      const ownerTitle = 'New Customer Request';
+      const ownerNotificationMessage = `You have received a new customer request from ${customer_name.trim()} for ${business.name}.`;
+      const notifResult = db
+        .prepare(
+          `INSERT INTO notifications (user_id, booking_id, title, message, type, is_read, created_at)
+           VALUES (?, ?, ?, ?, 'new_request', 0, ?)`
+        )
+        .run(business.owner_id, newBookingId, ownerTitle, ownerNotificationMessage, createdAt);
 
-      // Optional non-blocking Nodemailer email alert to the shop owner
-      const ownerRow = db
-        .prepare('SELECT name, email FROM users WHERE id = ?')
-        .get(business.owner_id) as { name: string; email: string } | undefined;
-      if (ownerRow) {
-        void sendBookingCreatedEmail({
-          ownerEmail: ownerRow.email,
-          ownerName: ownerRow.name,
-          businessName: business.name,
-          customerName: customer_name.trim(),
-          customerPhone: phone.trim(),
-          preferredDate: preferred_date.trim(),
-          message: message.trim(),
-        });
-      }
+      const ownerNotification = db
+        .prepare(
+          `SELECT n.id, n.user_id, n.booking_id, n.title, n.message, n.type, n.is_read, n.created_at,
+                  bk.business_id, b.name AS business_name, b.category AS business_category, b.area AS business_area,
+                  bk.customer_name, COALESCE(bk.customer_email, cu.email) AS customer_email,
+                  bk.phone AS customer_phone, bk.preferred_date, bk.message AS request_details,
+                  bk.status AS booking_status, bk.created_at AS booking_created_at
+           FROM notifications n
+           LEFT JOIN bookings bk ON n.booking_id = bk.id
+           LEFT JOIN businesses b ON bk.business_id = b.id
+           LEFT JOIN users cu ON bk.customer_id = cu.id
+           WHERE n.id = ?`
+        )
+        .get(Number(notifResult.lastInsertRowid)) as unknown as Notification;
+
+      const ownerUnreadRow = db
+        .prepare('SELECT COUNT(*) AS unreadCount FROM notifications WHERE user_id = ? AND is_read = 0')
+        .get(business.owner_id) as { unreadCount: number } | undefined;
 
       const booking = db
         .prepare(
@@ -807,7 +1323,40 @@ async function startServer() {
         )
         .get(newBookingId);
 
-      res.status(201).json({ booking });
+      // Push real-time SSE events immediately to both owner and customer
+      emitRealtimeEvent(business.owner_id, {
+        type: 'notification',
+        notification: ownerNotification,
+        unreadCount: ownerUnreadRow?.unreadCount ?? 1,
+      });
+      emitRealtimeEvent(business.owner_id, {
+        type: 'booking_created',
+        booking,
+      });
+      emitRealtimeEvent(req.user!.id, {
+        type: 'booking_created',
+        booking,
+      });
+
+      // Attempt real email delivery to the shop owner and report accurate provider status
+      const ownerRow = db
+        .prepare('SELECT name, email FROM users WHERE id = ?')
+        .get(business.owner_id) as { name: string; email: string } | undefined;
+
+      const emailStatus = ownerRow
+        ? await sendBookingCreatedEmail({
+            ownerEmail: ownerRow.email,
+            ownerName: ownerRow.name,
+            businessName: business.name,
+            customerName: customer_name.trim(),
+            customerPhone: phone.trim(),
+            preferredDate: preferred_date.trim(),
+            message: message.trim(),
+            requestId: newBookingId,
+          })
+        : { status: 'failed' as const, provider: 'none' as const, error: 'Shop owner email missing.' };
+
+      res.status(201).json({ booking, emailStatus });
     }
   );
 
@@ -829,15 +1378,128 @@ async function startServer() {
       const bookings = db
         .prepare(
           `SELECT bk.*, b.name AS business_name, b.category AS business_category,
-                  b.area AS business_area, b.phone AS business_phone
+                  b.area AS business_area, b.phone AS business_phone,
+                  b.owner_id AS business_owner_id,
+                  COALESCE(NULLIF(b.owner_display_name, ''), ou.name) AS business_owner_name,
+                  b.owner_profile_image AS business_owner_profile_image
            FROM bookings bk
            JOIN businesses b ON bk.business_id = b.id
+           LEFT JOIN users ou ON b.owner_id = ou.id
            WHERE bk.customer_id = ?
            ORDER BY bk.id DESC`
         )
         .all(req.user!.id);
 
       res.json({ bookings });
+    }
+  );
+
+  /**
+   * PATCH /api/bookings/:id/cancel
+   * Customer-only route to cancel a Pending request they created.
+   * Creates an owner notification and emits real-time SSE updates to both sides.
+   */
+  app.patch(
+    '/api/bookings/:id/cancel',
+    requireAuth,
+    requireRole('customer'),
+    (req: AuthenticatedRequest, res) => {
+      const bookingId = Number.parseInt(req.params.id, 10);
+      if (!Number.isInteger(bookingId) || bookingId <= 0) {
+        res.status(400).json({ error: 'Invalid booking ID.' });
+        return;
+      }
+
+      const row = db
+        .prepare(
+          `SELECT bk.id, bk.customer_id, bk.customer_name, bk.status, b.owner_id, b.name AS business_name
+           FROM bookings bk
+           JOIN businesses b ON bk.business_id = b.id
+           WHERE bk.id = ?`
+        )
+        .get(bookingId) as
+        | {
+            id: number;
+            customer_id: number;
+            customer_name: string;
+            status: BookingStatus;
+            owner_id: number;
+            business_name: string;
+          }
+        | undefined;
+
+      if (!row) {
+        res.status(404).json({ error: 'Service request not found.' });
+        return;
+      }
+      if (row.customer_id !== req.user!.id) {
+        res.status(403).json({ error: 'You can only cancel your own service requests.' });
+        return;
+      }
+      if (row.status !== 'Pending') {
+        res.status(400).json({
+          error: 'Only Pending requests can be cancelled.',
+        });
+        return;
+      }
+
+      const nowIso = new Date().toISOString();
+      db.prepare("UPDATE bookings SET status = 'Cancelled', updated_at = ? WHERE id = ?").run(
+        nowIso,
+        bookingId
+      );
+
+      const notifTitle = 'Request Cancelled';
+      const notifMsg = `${row.customer_name} cancelled their request for ${row.business_name}.`;
+      const notifRes = db
+        .prepare(
+          `INSERT INTO notifications (user_id, booking_id, title, message, type, is_read, created_at)
+           VALUES (?, ?, ?, ?, 'request_cancelled', 0, ?)`
+        )
+        .run(row.owner_id, bookingId, notifTitle, notifMsg, nowIso);
+
+      const ownerNotification = db
+        .prepare(
+          `SELECT n.id, n.user_id, n.booking_id, n.title, n.message, n.type, n.is_read, n.created_at,
+                  bk.business_id, b.name AS business_name, b.category AS business_category, b.area AS business_area,
+                  bk.customer_name, COALESCE(bk.customer_email, cu.email) AS customer_email,
+                  bk.phone AS customer_phone, bk.preferred_date, bk.message AS request_details,
+                  bk.status AS booking_status, bk.created_at AS booking_created_at
+           FROM notifications n
+           LEFT JOIN bookings bk ON n.booking_id = bk.id
+           LEFT JOIN businesses b ON bk.business_id = b.id
+           LEFT JOIN users cu ON bk.customer_id = cu.id
+           WHERE n.id = ?`
+        )
+        .get(Number(notifRes.lastInsertRowid)) as unknown as Notification;
+
+      const ownerUnreadRow = db
+        .prepare('SELECT COUNT(*) AS unreadCount FROM notifications WHERE user_id = ? AND is_read = 0')
+        .get(row.owner_id) as { unreadCount: number } | undefined;
+
+      const updated = db
+        .prepare(
+          `SELECT bk.*, b.name AS business_name, b.category AS business_category,
+                  b.area AS business_area, b.phone AS business_phone,
+                  b.owner_id AS business_owner_id,
+                  COALESCE(NULLIF(b.owner_display_name, ''), ou.name) AS business_owner_name,
+                  b.owner_profile_image AS business_owner_profile_image
+           FROM bookings bk
+           JOIN businesses b ON bk.business_id = b.id
+           LEFT JOIN users ou ON b.owner_id = ou.id
+           WHERE bk.id = ?`
+        )
+        .get(bookingId);
+
+      emitRealtimeEvent(row.owner_id, {
+        type: 'notification',
+        notification: ownerNotification,
+        unreadCount: ownerUnreadRow?.unreadCount ?? 1,
+      });
+      emitRealtimeEvent(row.owner_id, { type: 'booking_updated', booking: updated });
+      emitRealtimeEvent(row.customer_id, { type: 'booking_updated', booking: updated });
+
+      res.json({ booking: updated });
     }
   );
 
@@ -858,10 +1520,11 @@ async function startServer() {
 
       const bookings = db
         .prepare(
-          `SELECT bk.*, b.name AS business_name, b.category AS business_category,
-                  b.area AS business_area
+          `SELECT bk.*, COALESCE(bk.customer_email, cu.email) AS customer_email,
+                  b.name AS business_name, b.category AS business_category, b.area AS business_area
            FROM bookings bk
            JOIN businesses b ON bk.business_id = b.id
+           LEFT JOIN users cu ON bk.customer_id = cu.id
            WHERE b.owner_id = ?
            ORDER BY bk.id DESC`
         )
@@ -879,7 +1542,7 @@ async function startServer() {
     '/api/bookings/:id/status',
     requireAuth,
     requireRole('owner'),
-    (req: AuthenticatedRequest, res) => {
+    async (req: AuthenticatedRequest, res) => {
       const bookingId = Number.parseInt(req.params.id, 10);
       if (!Number.isInteger(bookingId) || bookingId <= 0) {
         res.status(400).json({ error: 'Invalid booking ID.' });
@@ -890,13 +1553,14 @@ async function startServer() {
       if (!VALID_BOOKING_STATUSES.includes(status as BookingStatus)) {
         res
           .status(400)
-          .json({ error: 'Status must be "Pending", "Accepted", or "Completed".' });
+          .json({ error: 'Status must be "Pending", "Accepted", "Rejected", or "Completed".' });
         return;
       }
 
       const bookingRow = db
         .prepare(
-          `SELECT bk.id, bk.customer_id, bk.preferred_date, b.owner_id, b.name AS business_name
+          `SELECT bk.id, bk.customer_id, bk.customer_email, bk.preferred_date, bk.status AS current_status,
+                  b.owner_id, b.name AS business_name
            FROM bookings bk
            JOIN businesses b ON bk.business_id = b.id
            WHERE bk.id = ?`
@@ -905,7 +1569,9 @@ async function startServer() {
         | {
             id: number;
             customer_id: number;
+            customer_email: string | null;
             preferred_date: string;
+            current_status: BookingStatus;
             owner_id: number;
             business_name: string;
           }
@@ -920,57 +1586,150 @@ async function startServer() {
         return;
       }
 
-      db.prepare('UPDATE bookings SET status = ? WHERE id = ?').run(status, bookingId);
+      // Duplicate-notification guard: skip re-inserting notifications or re-sending email if status unchanged
+      if (bookingRow.current_status === status) {
+        const current = db
+          .prepare(
+            `SELECT bk.*, b.name AS business_name, b.category AS business_category,
+                    b.area AS business_area, b.phone AS business_phone
+             FROM bookings bk
+             JOIN businesses b ON bk.business_id = b.id
+             WHERE bk.id = ?`
+          )
+          .get(bookingId);
+        res.json({ booking: current, notificationCreated: false, emailStatus: null });
+        return;
+      }
 
-      // Automatically notify the customer when the owner accepts or completes the request
       const nowIso = new Date().toISOString();
-      if (status === 'Accepted' || status === 'Completed') {
-        const customerMsg =
-          status === 'Accepted'
-            ? `Good news! ${bookingRow.business_name} accepted your service request for ${bookingRow.preferred_date}.`
-            : `Your service request with ${bookingRow.business_name} has been marked as Completed.`;
-
+      const rawAmount = req.body?.amount_paid;
+      const numericAmount =
+        typeof rawAmount === 'number' && Number.isFinite(rawAmount) && rawAmount >= 0
+          ? rawAmount
+          : null;
+      if (status === 'Completed') {
         db.prepare(
-          `INSERT INTO notifications (user_id, booking_id, message, is_read, created_at)
-           VALUES (?, ?, ?, 0, ?)`
-        ).run(bookingRow.customer_id, bookingId, customerMsg, nowIso);
+          'UPDATE bookings SET status = ?, updated_at = ?, completed_at = COALESCE(completed_at, ?), amount_paid = COALESCE(?, amount_paid) WHERE id = ?'
+        ).run(status, nowIso, nowIso, numericAmount, bookingId);
+      } else {
+        db.prepare('UPDATE bookings SET status = ?, updated_at = ? WHERE id = ?').run(
+          status,
+          nowIso,
+          bookingId
+        );
+      }
 
-        // Optional non-blocking Nodemailer email alert to the customer
+      let notificationCreated = false;
+      let emailStatus = null;
+
+      if (status === 'Accepted' || status === 'Rejected' || status === 'Completed') {
+        const notifMeta: { title: string; message: string; type: NotificationType } =
+          status === 'Accepted'
+            ? {
+                title: 'Request Accepted',
+                message: `Your request has been accepted by ${bookingRow.business_name}.`,
+                type: 'request_accepted',
+              }
+            : status === 'Rejected'
+              ? {
+                  title: 'Request Rejected',
+                  message: `Sorry, your request has been rejected by ${bookingRow.business_name}.`,
+                  type: 'request_rejected',
+                }
+              : {
+                  title: 'Request Completed',
+                  message: `Your request with ${bookingRow.business_name} has been marked as completed.`,
+                  type: 'request_completed',
+                };
+
+        // Prevent duplicate notification rows for the same booking + notification type
+        const existingNotif = db
+          .prepare('SELECT id FROM notifications WHERE user_id = ? AND booking_id = ? AND type = ?')
+          .get(bookingRow.customer_id, bookingId, notifMeta.type) as { id: number } | undefined;
+
+        if (!existingNotif) {
+          const notifResult = db
+            .prepare(
+              `INSERT INTO notifications (user_id, booking_id, title, message, type, is_read, created_at)
+               VALUES (?, ?, ?, ?, ?, 0, ?)`
+            )
+            .run(
+              bookingRow.customer_id,
+              bookingId,
+              notifMeta.title,
+              notifMeta.message,
+              notifMeta.type,
+              nowIso
+            );
+
+          notificationCreated = true;
+
+          const customerNotif = db
+            .prepare(
+              'SELECT id, user_id, booking_id, title, message, type, is_read, created_at FROM notifications WHERE id = ?'
+            )
+            .get(Number(notifResult.lastInsertRowid)) as unknown as Notification;
+
+          const customerUnreadRow = db
+            .prepare('SELECT COUNT(*) AS unreadCount FROM notifications WHERE user_id = ? AND is_read = 0')
+            .get(bookingRow.customer_id) as { unreadCount: number } | undefined;
+
+          // Push real-time notification immediately to the customer
+          emitRealtimeEvent(bookingRow.customer_id, {
+            type: 'notification',
+            notification: customerNotif,
+            unreadCount: customerUnreadRow?.unreadCount ?? 1,
+          });
+        }
+
+        // Send actual email to customer's registered email address and capture truthful delivery status
         const customerRow = db
           .prepare('SELECT name, email FROM users WHERE id = ?')
           .get(bookingRow.customer_id) as { name: string; email: string } | undefined;
-        if (customerRow) {
-          void sendBookingStatusEmail({
-            customerEmail: customerRow.email,
-            customerName: customerRow.name,
-            businessName: bookingRow.business_name,
-            preferredDate: bookingRow.preferred_date,
-            status,
-          });
-        }
+
+        const targetEmail = customerRow?.email || bookingRow.customer_email || '';
+        emailStatus = await sendBookingStatusEmail({
+          customerEmail: targetEmail,
+          customerName: customerRow?.name || 'Customer',
+          businessName: bookingRow.business_name,
+          preferredDate: bookingRow.preferred_date,
+          status,
+          requestId: bookingId,
+        });
       }
 
       const updated = db
         .prepare(
           `SELECT bk.*, b.name AS business_name, b.category AS business_category,
-                  b.area AS business_area
+                  b.area AS business_area, b.phone AS business_phone
            FROM bookings bk
            JOIN businesses b ON bk.business_id = b.id
            WHERE bk.id = ?`
         )
         .get(bookingId);
 
-      res.json({ booking: updated });
+      // Push live booking status update to BOTH customer and owner so neither needs to refresh
+      emitRealtimeEvent(bookingRow.customer_id, {
+        type: 'booking_updated',
+        booking: updated,
+      });
+      emitRealtimeEvent(bookingRow.owner_id, {
+        type: 'booking_updated',
+        booking: updated,
+      });
+
+      res.json({ booking: updated, notificationCreated, emailStatus });
     }
   );
 
   // =========================================================================
-  // 5. TWO-WAY NOTIFICATIONS ROUTES
+  // 5. TWO-WAY REAL-TIME NOTIFICATIONS ROUTES
   // =========================================================================
 
   /**
    * GET /api/notifications/:userId
    * Fetches all notifications for the logged-in user (newest first) along with unread count.
+   * Preserves full history so offline users see missed notifications immediately on next login.
    */
   app.get('/api/notifications/:userId', requireAuth, (req: AuthenticatedRequest, res) => {
     const targetUserId = Number.parseInt(req.params.userId, 10);
@@ -981,16 +1740,32 @@ async function startServer() {
 
     const notifications = db
       .prepare(
-        `SELECT id, user_id, booking_id, message, is_read, created_at
-         FROM notifications
-         WHERE user_id = ?
-         ORDER BY id DESC`
+        `SELECT n.id, n.user_id, n.booking_id, n.title, n.message, n.type, n.is_read, n.created_at,
+                bk.business_id, b.name AS business_name, b.category AS business_category, b.area AS business_area,
+                bk.customer_name, COALESCE(bk.customer_email, cu.email) AS customer_email,
+                bk.phone AS customer_phone, bk.preferred_date, bk.message AS request_details,
+                bk.status AS booking_status, bk.created_at AS booking_created_at
+         FROM notifications n
+         LEFT JOIN bookings bk ON n.booking_id = bk.id
+         LEFT JOIN businesses b ON bk.business_id = b.id
+         LEFT JOIN users cu ON bk.customer_id = cu.id
+         WHERE n.user_id = ?
+           AND (n.booking_id IS NULL OR b.owner_id = ? OR bk.customer_id = ?)
+         ORDER BY n.id DESC`
       )
-      .all(req.user!.id);
+      .all(req.user!.id, req.user!.id, req.user!.id);
 
     const unreadRow = db
-      .prepare('SELECT COUNT(*) AS unreadCount FROM notifications WHERE user_id = ? AND is_read = 0')
-      .get(req.user!.id) as { unreadCount: number } | undefined;
+      .prepare(
+        `SELECT COUNT(*) AS unreadCount
+         FROM notifications n
+         LEFT JOIN bookings bk ON n.booking_id = bk.id
+         LEFT JOIN businesses b ON bk.business_id = b.id
+         WHERE n.user_id = ?
+           AND n.is_read = 0
+           AND (n.booking_id IS NULL OR b.owner_id = ? OR bk.customer_id = ?)`
+      )
+      .get(req.user!.id, req.user!.id, req.user!.id) as { unreadCount: number } | undefined;
 
     res.json({
       notifications,
@@ -1000,7 +1775,7 @@ async function startServer() {
 
   /**
    * PATCH /api/notifications/:id/read
-   * Marks a single notification owned by the logged-in user as read.
+   * Marks a single notification owned by the logged-in user as read and syncs open tabs.
    */
   app.patch('/api/notifications/:id/read', requireAuth, (req: AuthenticatedRequest, res) => {
     const notificationId = Number.parseInt(req.params.id, 10);
@@ -1027,12 +1802,22 @@ async function startServer() {
       req.user!.id
     );
 
-    res.json({ updated: true, id: notificationId });
+    const unreadRow = db
+      .prepare('SELECT COUNT(*) AS unreadCount FROM notifications WHERE user_id = ? AND is_read = 0')
+      .get(req.user!.id) as { unreadCount: number } | undefined;
+
+    emitRealtimeEvent(req.user!.id, {
+      type: 'notifications_read',
+      notificationId,
+      unreadCount: unreadRow?.unreadCount ?? 0,
+    });
+
+    res.json({ updated: true, id: notificationId, unreadCount: unreadRow?.unreadCount ?? 0 });
   });
 
   /**
    * PATCH /api/notifications/user/:userId/read-all
-   * Marks all notifications for the logged-in user as read.
+   * Marks all notifications for the logged-in user as read and syncs open tabs.
    */
   app.patch(
     '/api/notifications/user/:userId/read-all',
@@ -1045,7 +1830,14 @@ async function startServer() {
       }
 
       db.prepare('UPDATE notifications SET is_read = 1 WHERE user_id = ?').run(req.user!.id);
-      res.json({ updated: true });
+
+      emitRealtimeEvent(req.user!.id, {
+        type: 'notifications_read',
+        all: true,
+        unreadCount: 0,
+      });
+
+      res.json({ updated: true, unreadCount: 0 });
     }
   );
 

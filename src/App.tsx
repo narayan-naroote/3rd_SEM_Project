@@ -2,11 +2,13 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { Bell, X } from 'lucide-react';
 import { AboutUsPage } from './components/AboutUsPage';
 import { AuthPage } from './components/AuthPage';
+import { BrandLogo } from './components/BrandLogo';
 import { CustomerPortal } from './components/CustomerPortal';
 import { LandingPage } from './components/LandingPage';
 import { Navbar, type AppPage } from './components/Navbar';
 import { OwnerPortal } from './components/OwnerPortal';
 import { apiRequest } from './utils/api';
+import { updateBookingStatusInStorage } from './utils/bookingStorage';
 import { calculateShopRating, loadAllReviewsFromStorage } from './utils/reviewStorage';
 import {
   idsMatch,
@@ -14,10 +16,13 @@ import {
   migrateLegacyStoredShops,
   saveShopsToStorage,
 } from './utils/shopStorage';
+import { msUntilNextMinute } from './utils/timeIst';
 import type {
   AuthUser,
+  Booking,
   BookingStatus,
   Business,
+  EmailDeliveryResult,
   Notification,
   ShopId,
   UserRole,
@@ -29,19 +34,109 @@ import type {
  * - Single synchronized 60-second live IST timer (nowTick) shared across Navbar, Home, Customer & Owner portals
  * - Active view, in-memory authentication state, favorites, notification polling, and live toast alerts
  */
+function resolveRouteFromPath(pathname: string): {
+  page: AppPage;
+  customerMode: 'browse' | 'dashboard';
+} {
+  const clean = pathname.replace(/\/+$/, '') || '/';
+  if (clean === '/customer/dashboard') return { page: 'customer', customerMode: 'dashboard' };
+  if (clean === '/customer') return { page: 'customer', customerMode: 'browse' };
+  if (clean === '/owner/dashboard' || clean === '/owner') {
+    return { page: 'owner', customerMode: 'browse' };
+  }
+  if (clean === '/about') return { page: 'about', customerMode: 'browse' };
+  if (clean === '/login' || clean === '/signup' || clean === '/auth') {
+    return { page: 'auth', customerMode: 'browse' };
+  }
+  return { page: 'landing', customerMode: 'browse' };
+}
+
+function buildPathForRoute(page: AppPage, customerMode: 'browse' | 'dashboard'): string {
+  switch (page) {
+    case 'customer':
+      return customerMode === 'dashboard' ? '/customer/dashboard' : '/customer';
+    case 'owner':
+      return '/owner/dashboard';
+    case 'about':
+      return '/about';
+    case 'auth':
+      return '/auth';
+    case 'landing':
+    default:
+      return '/';
+  }
+}
+
 export default function App() {
-  const [currentPage, setCurrentPage] = useState<AppPage>('landing');
+  const initialRoute = useRef(
+    typeof window !== 'undefined'
+      ? resolveRouteFromPath(window.location.pathname)
+      : { page: 'landing' as AppPage, customerMode: 'browse' as const }
+  );
+  const [currentPage, setCurrentPage] = useState<AppPage>(initialRoute.current.page);
+  const [customerMode, setCustomerMode] = useState<'browse' | 'dashboard'>(
+    initialRoute.current.customerMode
+  );
   const [preferredAuthRole, setPreferredAuthRole] = useState<UserRole>('customer');
   const [postAuthPage, setPostAuthPage] = useState<AppPage | null>(null);
 
-  // Centralized live clock ticked every 60 seconds so Open/Closed statuses update automatically
+  const navigateTo = useCallback(
+    (page: AppPage, mode: 'browse' | 'dashboard' = 'browse', replace = false) => {
+      setCurrentPage(page);
+      if (page === 'customer') {
+        setCustomerMode(mode);
+      }
+      if (typeof window !== 'undefined') {
+        const targetPath = buildPathForRoute(page, page === 'customer' ? mode : 'browse');
+        if (window.location.pathname !== targetPath) {
+          if (replace) {
+            window.history.replaceState({}, '', targetPath);
+          } else {
+            window.history.pushState({}, '', targetPath);
+          }
+        }
+      }
+    },
+    []
+  );
+
+  // Sync app view when browser back/forward buttons are used
+  useEffect(() => {
+    const onPopState = () => {
+      const next = resolveRouteFromPath(window.location.pathname);
+      setCurrentPage(next.page);
+      setCustomerMode(next.customerMode);
+    };
+    window.addEventListener('popstate', onPopState);
+    return () => window.removeEventListener('popstate', onPopState);
+  }, []);
+
+  // Centralized live clock aligned to exact IST minute rollovers + tab focus/visibility sync
   const [nowTick, setNowTick] = useState<Date>(() => new Date());
 
   useEffect(() => {
-    const timer = window.setInterval(() => {
+    let timeoutId: number | null = null;
+    const scheduleNextTick = () => {
+      const now = new Date();
+      timeoutId = window.setTimeout(() => {
+        setNowTick(new Date());
+        scheduleNextTick();
+      }, msUntilNextMinute(now));
+    };
+
+    const handleSyncNow = () => {
       setNowTick(new Date());
-    }, 60_000);
-    return () => window.clearInterval(timer);
+    };
+
+    scheduleNextTick();
+    window.addEventListener('focus', handleSyncNow);
+    document.addEventListener('visibilitychange', handleSyncNow);
+
+    return () => {
+      if (timeoutId !== null) window.clearTimeout(timeoutId);
+      window.removeEventListener('focus', handleSyncNow);
+      document.removeEventListener('visibilitychange', handleSyncNow);
+    };
   }, []);
 
   // Load shops from localStorage immediately on mount; only fall back to API seeds if localStorage is null
@@ -100,28 +195,51 @@ export default function App() {
   const [customerInitialCategory, setCustomerInitialCategory] = useState('All');
   const [customerInitialShopId, setCustomerInitialShopId] = useState<ShopId | null>(null);
 
-  // Auth state stored strictly in React memory
+  // Persistent auth state restored automatically via HttpOnly session cookie
   const [user, setUser] = useState<AuthUser | null>(null);
   const [token, setToken] = useState<string | null>(null);
 
   // Persistent Favorites state synced with SQLite (plus local fallback for locally registered shops)
   const [favoriteIds, setFavoriteIds] = useState<ShopId[]>([]);
 
-  // Persistent two-way notifications & live toast pop-up state
+  // Persistent two-way notifications, live SSE booking sync & toast pop-up state
   const [notifications, setNotifications] = useState<Notification[]>([]);
   const [unreadCount, setUnreadCount] = useState(0);
-  const [toastMessage, setToastMessage] = useState<string | null>(null);
+  const [updatingBookingId, setUpdatingBookingId] = useState<ShopId | null>(null);
+  const [toast, setToast] = useState<{ title?: string; message: string } | null>(null);
+  const [liveBookingEvent, setLiveBookingEvent] = useState<{
+    seq: number;
+    booking: Booking;
+  } | null>(null);
   const latestKnownNotifIdRef = useRef<number | null>(null);
+  const liveEventSeqRef = useRef(0);
   const toastTimerRef = useRef<number | null>(null);
 
-  const showToast = useCallback((message: string) => {
-    setToastMessage(message);
+  const showToast = useCallback((message: string, title?: string) => {
+    setToast({ title, message });
     if (toastTimerRef.current !== null) {
       window.clearTimeout(toastTimerRef.current);
     }
     toastTimerRef.current = window.setTimeout(() => {
-      setToastMessage(null);
-    }, 5000);
+      setToast(null);
+    }, 5500);
+  }, []);
+
+  // Restore active persistent session on initial load (survives refreshes & server restarts)
+  useEffect(() => {
+    let active = true;
+    apiRequest<{ user: AuthUser; token: string }>('/api/auth/me')
+      .then((res) => {
+        if (!active) return;
+        setUser(res.user);
+        setToken(res.token);
+      })
+      .catch(() => {
+        // Not signed in or session expired — stay signed out quietly
+      });
+    return () => {
+      active = false;
+    };
   }, []);
 
   // Shop mutation handlers that immediately update BOTH React state and localStorage
@@ -195,7 +313,7 @@ export default function App() {
           latestKnownNotifIdRef.current !== null &&
           newest.id > latestKnownNotifIdRef.current
         ) {
-          showToast(newest.message);
+          showToast(newest.message, newest.title);
         }
         if (newest) {
           latestKnownNotifIdRef.current = newest.id;
@@ -203,18 +321,19 @@ export default function App() {
           latestKnownNotifIdRef.current = 0;
         }
       } catch {
-        // Ignore transient background poll errors
+        // Ignore transient background fetch errors
       }
     },
     [user, token, showToast]
   );
 
-  // Load favorites + poll notifications immediately on login and every 10 seconds while signed in
+  // Load favorites + offline notifications immediately on login and subscribe to real-time SSE stream
   useEffect(() => {
     if (!user || !token) {
       setNotifications([]);
       setUnreadCount(0);
       setFavoriteIds([]);
+      setLiveBookingEvent(null);
       latestKnownNotifIdRef.current = null;
       return;
     }
@@ -224,12 +343,96 @@ export default function App() {
       .catch(() => setFavoriteIds([]));
 
     fetchNotifications(false);
-    const intervalId = window.setInterval(() => {
-      fetchNotifications(true);
-    }, 10_000);
 
-    return () => window.clearInterval(intervalId);
-  }, [user, token, fetchNotifications]);
+    const stream = new EventSource('/api/events/stream', { withCredentials: true });
+
+    stream.onmessage = (event: MessageEvent) => {
+      try {
+        const payload = JSON.parse(event.data) as {
+          type?: string;
+          notification?: Notification;
+          notificationId?: number;
+          all?: boolean;
+          unreadCount?: number;
+          booking?: Booking;
+          business?: Business;
+        };
+
+        if (payload.type === 'business_updated' && payload.business) {
+          const updatedBiz = payload.business;
+          setShops((prev) => {
+            const exists = prev.some((s) => idsMatch(s.id, updatedBiz.id));
+            const next = exists
+              ? prev.map((s) => (idsMatch(s.id, updatedBiz.id) ? updatedBiz : s))
+              : [updatedBiz, ...prev];
+            saveShopsToStorage(next);
+            return next;
+          });
+          return;
+        }
+
+        if (payload.type === 'notification' && payload.notification) {
+          const incomingNotif = payload.notification;
+          setNotifications((prev) => {
+            if (prev.some((item) => item.id === incomingNotif.id)) {
+              return prev;
+            }
+            return [incomingNotif, ...prev];
+          });
+          if (typeof payload.unreadCount === 'number') {
+            setUnreadCount(payload.unreadCount);
+          } else if (incomingNotif.is_read === 0) {
+            setUnreadCount((count) => count + 1);
+          }
+          latestKnownNotifIdRef.current = Math.max(
+            latestKnownNotifIdRef.current ?? 0,
+            incomingNotif.id
+          );
+          showToast(incomingNotif.message, incomingNotif.title);
+          return;
+        }
+
+        if (payload.type === 'notifications_read') {
+          if (payload.all) {
+            setNotifications((prev) => prev.map((n) => ({ ...n, is_read: 1 })));
+          } else if (typeof payload.notificationId === 'number') {
+            setNotifications((prev) =>
+              prev.map((n) => (n.id === payload.notificationId ? { ...n, is_read: 1 } : n))
+            );
+          }
+          if (typeof payload.unreadCount === 'number') {
+            setUnreadCount(payload.unreadCount);
+          }
+          return;
+        }
+
+        if (
+          (payload.type === 'booking_created' || payload.type === 'booking_updated') &&
+          payload.booking
+        ) {
+          const updatedBooking = payload.booking;
+          if (payload.type === 'booking_updated') {
+            setNotifications((prev) =>
+              prev.map((n) =>
+                n.booking_id !== null && idsMatch(n.booking_id, updatedBooking.id)
+                  ? { ...n, booking_status: updatedBooking.status }
+                  : n
+              )
+            );
+          }
+          liveEventSeqRef.current += 1;
+          setLiveBookingEvent({ seq: liveEventSeqRef.current, booking: updatedBooking });
+        }
+      } catch {
+        // Ignore malformed event payloads
+      }
+    };
+
+    return () => {
+      stream.onmessage = null;
+      stream.close();
+    };
+  }, [user, token, fetchNotifications, showToast]);
 
   async function handleToggleFavorite(businessId: ShopId) {
     if (!user || !token) {
@@ -297,7 +500,7 @@ export default function App() {
   function handleOpenAuthWithRole(role: UserRole, redirectTo?: AppPage) {
     setPreferredAuthRole(role);
     setPostAuthPage(redirectTo ?? (role === 'owner' ? 'owner' : 'customer'));
-    setCurrentPage('auth');
+    navigateTo('auth');
   }
 
   function handleAuthSuccess(authenticatedUser: AuthUser, authToken: string) {
@@ -305,51 +508,141 @@ export default function App() {
     setUser(authenticatedUser);
     setToken(authToken);
 
-    if (postAuthPage) {
-      setCurrentPage(postAuthPage);
-      setPostAuthPage(null);
-      return;
+    if (postAuthPage && postAuthPage !== 'auth') {
+      if (postAuthPage === 'owner' && authenticatedUser.role === 'owner') {
+        setPostAuthPage(null);
+        navigateTo('owner', 'browse', true);
+        return;
+      }
+      if (postAuthPage === 'customer' && authenticatedUser.role === 'customer') {
+        setPostAuthPage(null);
+        navigateTo('customer', 'dashboard', true);
+        return;
+      }
+      if (postAuthPage === 'landing' || postAuthPage === 'about') {
+        setPostAuthPage(null);
+        navigateTo(postAuthPage, 'browse', true);
+        return;
+      }
     }
 
-    setCurrentPage(authenticatedUser.role === 'owner' ? 'owner' : 'customer');
+    setPostAuthPage(null);
+    if (authenticatedUser.role === 'owner') {
+      navigateTo('owner', 'browse', true);
+    } else {
+      navigateTo('customer', 'dashboard', true);
+    }
   }
 
-  function handleLogout() {
+  async function handleLogout() {
+    const activeToken = token;
     setUser(null);
     setToken(null);
     setFavoriteIds([]);
     setNotifications([]);
     setUnreadCount(0);
+    setLiveBookingEvent(null);
     latestKnownNotifIdRef.current = null;
-    setCurrentPage('landing');
+    navigateTo('landing', 'browse', true);
+
+    try {
+      await apiRequest('/api/auth/logout', {
+        method: 'POST',
+        token: activeToken,
+      });
+    } catch {
+      // Cookie and local state already cleared
+    }
   }
 
   function handleSearchFromHome(searchQuery: string, category = 'All') {
     setCustomerInitialSearch(searchQuery);
     setCustomerInitialCategory(category);
     setCustomerInitialShopId(null);
-    setCurrentPage('customer');
+    navigateTo('customer', 'browse');
   }
 
   function handleOpenShopFromHome(shopId: ShopId) {
     setCustomerInitialSearch('');
     setCustomerInitialCategory('All');
     setCustomerInitialShopId(shopId);
-    setCurrentPage('customer');
+    navigateTo('customer', 'browse');
   }
 
-  function handleBookingSubmitted() {
+  function formatEmailDeliveryNote(emailStatus?: EmailDeliveryResult): string {
+    if (!emailStatus) return '';
+    if (emailStatus.status === 'sent') return ' Email sent.';
+    if (emailStatus.status === 'failed') return ' Email delivery failed.';
+    return ' Email service not configured.';
+  }
+
+  function handleBookingSubmitted(businessName: string, emailStatus?: EmailDeliveryResult) {
     fetchNotifications(false);
+    const emailNote = formatEmailDeliveryNote(emailStatus);
+    if (emailNote) {
+      showToast(`In-app notification sent to ${businessName}.${emailNote}`, 'Request Sent');
+    }
   }
 
-  function handleOwnerStatusUpdated(status: BookingStatus, customerName: string) {
+  function handleOwnerStatusUpdated(
+    status: BookingStatus,
+    customerName: string,
+    emailStatus?: EmailDeliveryResult
+  ) {
+    const emailNote = formatEmailDeliveryNote(emailStatus);
     if (status === 'Accepted') {
-      showToast(`Accepted ${customerName}'s request. Notification sent to customer.`);
+      showToast(
+        `Accepted ${customerName}'s request. In-app notification sent.${emailNote}`,
+        'Request Accepted'
+      );
+    } else if (status === 'Rejected') {
+      showToast(
+        `Rejected ${customerName}'s request. In-app notification sent.${emailNote}`,
+        'Request Rejected'
+      );
     } else if (status === 'Completed') {
-      showToast(`Marked ${customerName}'s request as Completed. Notification sent to customer.`);
+      showToast(
+        `Marked ${customerName}'s request as Completed. In-app notification sent.${emailNote}`,
+        'Request Completed'
+      );
     }
     fetchNotifications(false);
   }
+
+  const handleOwnerUpdateBookingStatus = useCallback(
+    async (bookingId: ShopId, status: BookingStatus) => {
+      if (!token) return;
+      setUpdatingBookingId(bookingId);
+      try {
+        const res = await apiRequest<{
+          booking: Booking;
+          emailStatus?: EmailDeliveryResult;
+        }>(`/api/bookings/${encodeURIComponent(String(bookingId))}/status`, {
+          method: 'PATCH',
+          token,
+          body: { status },
+        });
+        updateBookingStatusInStorage(bookingId, res.booking.status);
+        setNotifications((prev) =>
+          prev.map((n) =>
+            n.booking_id !== null && idsMatch(n.booking_id, bookingId)
+              ? { ...n, booking_status: res.booking.status }
+              : n
+          )
+        );
+        liveEventSeqRef.current += 1;
+        setLiveBookingEvent({ seq: liveEventSeqRef.current, booking: res.booking });
+        handleOwnerStatusUpdated(status, res.booking.customer_name, res.emailStatus);
+      } catch (err) {
+        const message = err instanceof Error ? err.message : 'Failed to update booking status.';
+        showToast(message, 'Update Failed');
+      } finally {
+        setUpdatingBookingId(null);
+      }
+    },
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [token, showToast]
+  );
 
   return (
     <div className="min-h-screen flex flex-col bg-slate-50 text-slate-900">
@@ -365,8 +658,10 @@ export default function App() {
             setCustomerInitialSearch('');
             setCustomerInitialCategory('All');
             setCustomerInitialShopId(null);
+            navigateTo('customer', user?.role === 'customer' ? 'dashboard' : 'browse');
+            return;
           }
-          setCurrentPage(page);
+          navigateTo(page);
         }}
         onLogout={handleLogout}
         onMarkNotificationRead={handleMarkNotificationRead}
@@ -380,8 +675,20 @@ export default function App() {
             loadingShops={loadingShops}
             nowTick={nowTick}
             favoriteIds={favoriteIds}
+            user={user}
+            notifications={notifications}
+            unreadCount={unreadCount}
+            updatingBookingId={updatingBookingId}
+            onMarkNotificationRead={handleMarkNotificationRead}
+            onMarkAllNotificationsRead={handleMarkAllNotificationsRead}
+            onUpdateBookingStatus={handleOwnerUpdateBookingStatus}
             onToggleFavorite={handleToggleFavorite}
-            onNavigate={(page) => setCurrentPage(page)}
+            onNavigate={(page) =>
+              navigateTo(
+                page,
+                page === 'customer' && user?.role === 'customer' ? 'dashboard' : 'browse'
+              )
+            }
             onOpenAuthWithRole={(role) => handleOpenAuthWithRole(role)}
             onSearchFromHome={handleSearchFromHome}
             onOpenShopFromHome={handleOpenShopFromHome}
@@ -389,7 +696,7 @@ export default function App() {
         )}
 
         {currentPage === 'about' && (
-          <AboutUsPage onNavigate={(page) => setCurrentPage(page)} />
+          <AboutUsPage onNavigate={(page) => navigateTo(page)} />
         )}
 
         {currentPage === 'customer' && (
@@ -399,14 +706,30 @@ export default function App() {
             shops={shops}
             loadingShops={loadingShops}
             nowTick={nowTick}
+            liveBookingEvent={liveBookingEvent}
             favoriteIds={favoriteIds}
             onToggleFavorite={handleToggleFavorite}
             onReviewUpdated={handleShopReviewUpdated}
             initialSearch={customerInitialSearch}
             initialCategory={customerInitialCategory}
             initialShopId={customerInitialShopId}
+            initialMode={customerMode}
+            onModeChange={(mode) => {
+              setCustomerMode(mode);
+              if (typeof window !== 'undefined') {
+                const target = buildPathForRoute('customer', mode);
+                if (window.location.pathname !== target) {
+                  window.history.pushState({}, '', target);
+                }
+              }
+            }}
             onClearInitialShopId={() => setCustomerInitialShopId(null)}
             onRequireCustomerAuth={() => handleOpenAuthWithRole('customer', 'customer')}
+            onProfileUpdated={(updatedUser) => {
+              setUser(updatedUser);
+              showToast('Profile details updated.', 'Profile Saved');
+            }}
+            onLogout={handleLogout}
             onBookingSubmitted={handleBookingSubmitted}
           />
         )}
@@ -417,9 +740,20 @@ export default function App() {
             token={token}
             allShops={shops}
             nowTick={nowTick}
+            liveBookingEvent={liveBookingEvent}
+            notifications={notifications}
+            unreadCount={unreadCount}
+            updatingBookingId={updatingBookingId}
+            onMarkNotificationRead={handleMarkNotificationRead}
+            onMarkAllNotificationsRead={handleMarkAllNotificationsRead}
+            onUpdateBookingStatus={handleOwnerUpdateBookingStatus}
             onShopCreated={handleShopCreated}
             onShopUpdated={handleShopUpdated}
             onShopDeleted={handleShopDeleted}
+            onUserUpdated={(updatedUser) => {
+              setUser(updatedUser);
+              showToast('Profile updated successfully.', 'Profile Saved');
+            }}
             onRequireOwnerAuth={() => handleOpenAuthWithRole('owner', 'owner')}
             onStatusUpdated={handleOwnerStatusUpdated}
           />
@@ -429,23 +763,28 @@ export default function App() {
           <AuthPage
             initialRole={preferredAuthRole}
             onAuthSuccess={handleAuthSuccess}
-            onCancel={() => setCurrentPage('landing')}
+            onCancel={() => navigateTo('landing')}
           />
         )}
       </div>
 
       {/* Live Toast Notification Pop-up */}
-      {toastMessage && (
+      {toast && (
         <div
           role="status"
           aria-live="polite"
           className="fixed bottom-5 right-5 z-50 max-w-sm bg-slate-900 text-white px-4 py-3 rounded-xl shadow-lg border border-slate-700 flex items-start gap-3"
         >
           <Bell className="w-4 h-4 text-emerald-400 shrink-0 mt-0.5" aria-hidden="true" />
-          <p className="text-xs sm:text-sm leading-relaxed flex-1">{toastMessage}</p>
+          <div className="flex-1 space-y-0.5">
+            {toast.title && (
+              <p className="text-xs font-bold text-white leading-tight">{toast.title}</p>
+            )}
+            <p className="text-xs sm:text-sm text-slate-200 leading-relaxed">{toast.message}</p>
+          </div>
           <button
             type="button"
-            onClick={() => setToastMessage(null)}
+            onClick={() => setToast(null)}
             aria-label="Dismiss notification"
             className="text-slate-400 hover:text-white shrink-0"
           >
@@ -457,7 +796,11 @@ export default function App() {
       {/* Quiet Footer */}
       <footer className="border-t border-slate-200 bg-white mt-12">
         <div className="max-w-6xl mx-auto px-4 sm:px-6 py-6 flex flex-col sm:flex-row items-center justify-between gap-4 text-xs text-slate-500">
-          <p>Local Business Market Place · Neighborhood Service Directory</p>
+          <div className="flex items-center gap-3">
+            <BrandLogo variant="full" size="sm" />
+            <span className="hidden sm:inline text-slate-300" aria-hidden="true">|</span>
+            <span className="hidden sm:inline">Neighborhood Service Directory</span>
+          </div>
           <p>Operating status calculated live in Indian Standard Time (Asia/Kolkata)</p>
         </div>
       </footer>

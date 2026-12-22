@@ -1,0 +1,43 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" fill="none" role="img" aria-label="LOCORA">
+  <defs>
+    <linearGradient id="locoraPin" x1="14" y1="6" x2="50" y2="58" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#2563EB" />
+      <stop offset="100%" stop-color="#1E40AF" />
+    </linearGradient>
+  </defs>
+
+  <!-- Subtle anchor shadow -->
+  <ellipse cx="32" cy="57.5" rx="10.5" ry="3" fill="#1D4ED8" fill-opacity="0.24" />
+
+  <!-- Location map pin -->
+  <path
+    d="M32 5C19.297 5 9 15.14 9 27.648C9 42.345 27.772 54.687 30.892 56.634C31.572 57.058 32.428 57.058 33.108 56.634C36.228 54.687 55 42.345 55 27.648C55 15.14 44.703 5 32 5Z"
+    fill="url(#locoraPin)"
+  />
+
+  <!-- Crisp white inner emblem disc -->
+  <circle cx="32" cy="27.5" r="14.8" fill="#FFFFFF" />
+
+  <!-- Storefront building body -->
+  <rect x="22.5" y="26.5" width="19" height="10.5" rx="1.5" fill="#1E3A8A" />
+
+  <!-- Doorway -->
+  <path d="M29.2 37V31.5C29.2 30.672 29.872 30 30.7 30H33.3C34.128 30 34.8 30.672 34.8 31.5V37H29.2Z" fill="#FFFFFF" />
+
+  <!-- Windows -->
+  <rect x="24.5" y="29.6" width="3.1" height="3.1" rx="0.6" fill="#BFDBFE" />
+  <rect x="36.4" y="29.6" width="3.1" height="3.1" rx="0.6" fill="#BFDBFE" />
+
+  <!-- Base ledge -->
+  <rect x="21" y="36.4" width="22" height="1.8" rx="0.9" fill="#1D4ED8" />
+
+  <!-- Storefront awning -->
+  <path d="M21 25.8L23.4 20.6C23.69 19.97 24.32 19.57 25.01 19.57H38.99C39.68 19.57 40.31 19.97 40.6 20.6L43 25.8H21Z" fill="#2563EB" />
+  <path d="M26.5 19.57L25.4 25.8H28.8L29.4 19.57H26.5Z" fill="#FFFFFF" fill-opacity="0.92" />
+  <path d="M34.6 19.57L35.2 25.8H38.6L37.5 19.57H34.6Z" fill="#FFFFFF" fill-opacity="0.92" />
+
+  <!-- Awning scallops -->
+  <path d="M21 25.8C21 27.15 22.25 28.2 23.75 28.2C25.25 28.2 26.5 27.15 26.5 25.8C26.5 27.15 27.72 28.2 29.25 28.2C30.78 28.2 32 27.15 32 25.8C32 27.15 33.22 28.2 34.75 28.2C36.28 28.2 37.5 27.15 37.5 25.8C37.5 27.15 38.75 28.2 40.25 28.2C41.75 28.2 43 27.15 43 25.8H21Z" fill="#1D4ED8" />
+  <path d="M26.5 25.8C26.5 27.15 27.72 28.2 29.25 28.2C30.78 28.2 32 27.15 32 25.8H26.5Z" fill="#FFFFFF" />
+  <path d="M37.5 25.8C37.5 27.15 38.75 28.2 40.25 28.2C41.75 28.2 43 27.15 43 25.8H37.5Z" fill="#FFFFFF" />
+</svg>

@@ -10,6 +10,7 @@ export interface ShopSuggestion {
   area: string;
   open_time: string;
   close_time: string;
+  weekly_hours?: Business['weekly_hours'];
 }
 
 type FlatSuggestion =
@@ -115,6 +116,7 @@ export function SearchAutocomplete({
           area: s.area,
           open_time: s.open_time,
           close_time: s.close_time,
+          weekly_hours: s.weekly_hours,
         }));
 
       setSuggestedCategories(nextCategories);
@@ -289,7 +291,8 @@ export function SearchAutocomplete({
                 const statusSummary = getShopStatusSummary(
                   shop.open_time,
                   shop.close_time,
-                  nowTick
+                  nowTick,
+                  shop.weekly_hours
                 );
                 const openNow = statusSummary.isOpen;
 

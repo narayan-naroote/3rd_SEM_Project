@@ -32,6 +32,8 @@ export function getDb(): DatabaseSync {
       email TEXT NOT NULL UNIQUE,
       password_hash TEXT NOT NULL,
       role TEXT NOT NULL CHECK (role IN ('customer', 'owner')),
+      phone TEXT,
+      address TEXT,
       profile_image TEXT NOT NULL DEFAULT '${DEFAULT_OWNER_AVATAR}',
       created_at TEXT NOT NULL
     );
@@ -46,6 +48,7 @@ export function getDb(): DatabaseSync {
       description TEXT NOT NULL,
       open_time TEXT NOT NULL DEFAULT '09:30',
       close_time TEXT NOT NULL DEFAULT '18:00',
+      weekly_hours TEXT,
       shop_image TEXT NOT NULL DEFAULT '/defaults/shop-default.svg',
       owner_profile_image TEXT NOT NULL DEFAULT '${DEFAULT_OWNER_AVATAR}',
       owner_display_name TEXT,
@@ -58,11 +61,15 @@ export function getDb(): DatabaseSync {
       business_id INTEGER NOT NULL,
       customer_id INTEGER NOT NULL,
       customer_name TEXT NOT NULL,
+      customer_email TEXT,
       phone TEXT NOT NULL,
       preferred_date TEXT NOT NULL,
       message TEXT NOT NULL,
-      status TEXT NOT NULL DEFAULT 'Pending' CHECK (status IN ('Pending', 'Accepted', 'Completed')),
+      status TEXT NOT NULL DEFAULT 'Pending' CHECK (status IN ('Pending', 'Accepted', 'Rejected', 'Completed', 'Cancelled')),
+      amount_paid REAL,
+      completed_at TEXT,
       created_at TEXT NOT NULL,
+      updated_at TEXT,
       FOREIGN KEY (business_id) REFERENCES businesses(id) ON DELETE CASCADE,
       FOREIGN KEY (customer_id) REFERENCES users(id) ON DELETE CASCADE
     );
@@ -83,11 +90,21 @@ export function getDb(): DatabaseSync {
       id INTEGER PRIMARY KEY AUTOINCREMENT,
       user_id INTEGER NOT NULL,
       booking_id INTEGER,
+      title TEXT NOT NULL DEFAULT 'Service Update',
       message TEXT NOT NULL,
+      type TEXT NOT NULL DEFAULT 'new_request',
       is_read INTEGER NOT NULL DEFAULT 0,
       created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
       FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE,
       FOREIGN KEY (booking_id) REFERENCES bookings(id) ON DELETE CASCADE
+    );
+
+    CREATE TABLE IF NOT EXISTS sessions (
+      token_hash TEXT PRIMARY KEY,
+      user_id INTEGER NOT NULL,
+      expires_at TEXT NOT NULL,
+      created_at TEXT NOT NULL,
+      FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
     );
 
     CREATE TABLE IF NOT EXISTS favorites (
@@ -103,10 +120,27 @@ export function getDb(): DatabaseSync {
 
   dbInstance = db;
   ensureOwnerDisplayNameColumn(db);
+  ensureWeeklyHoursColumn(db);
+  ensureUserProfileColumns(db);
+  ensureBookingsAndNotificationsSchema(db);
   seedInitialData(db);
   migrateSeedShopMedia(db);
   migrateSeedShopHours(db);
+  seedInitialBookingsIfEmpty(db);
   return dbInstance;
+}
+
+/**
+ * Adds phone and address columns to pre-existing users table safely.
+ */
+function ensureUserProfileColumns(db: DatabaseSync): void {
+  const columns = db.prepare('PRAGMA table_info(users)').all() as Array<{ name: string }>;
+  if (!columns.some((col) => col.name === 'phone')) {
+    db.exec('ALTER TABLE users ADD COLUMN phone TEXT;');
+  }
+  if (!columns.some((col) => col.name === 'address')) {
+    db.exec('ALTER TABLE users ADD COLUMN address TEXT;');
+  }
 }
 
 /**
@@ -117,6 +151,105 @@ function ensureOwnerDisplayNameColumn(db: DatabaseSync): void {
   const hasColumn = columns.some((col) => col.name === 'owner_display_name');
   if (!hasColumn) {
     db.exec('ALTER TABLE businesses ADD COLUMN owner_display_name TEXT;');
+  }
+}
+
+/**
+ * Adds weekly_hours JSON column to pre-existing SQLite databases safely.
+ */
+function ensureWeeklyHoursColumn(db: DatabaseSync): void {
+  const columns = db.prepare('PRAGMA table_info(businesses)').all() as Array<{ name: string }>;
+  if (!columns.some((col) => col.name === 'weekly_hours')) {
+    db.exec('ALTER TABLE businesses ADD COLUMN weekly_hours TEXT;');
+  }
+}
+
+/**
+ * Safely upgrades pre-existing bookings and notifications tables:
+ * - Rebuilds bookings table only if the old CHECK constraint lacks 'Rejected'
+ * - Adds customer_email and updated_at columns to bookings if missing
+ * - Adds title and type columns to notifications if missing
+ */
+function ensureBookingsAndNotificationsSchema(db: DatabaseSync): void {
+  const tableRow = db
+    .prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'bookings'")
+    .get() as { sql?: string } | undefined;
+
+  if (tableRow?.sql && (!tableRow.sql.includes("'Rejected'") || !tableRow.sql.includes("'Cancelled'"))) {
+    const existingCols = (
+      db.prepare('PRAGMA table_info(bookings)').all() as Array<{ name: string }>
+    ).map((c) => c.name);
+    const hasEmail = existingCols.includes('customer_email');
+    const hasUpdated = existingCols.includes('updated_at');
+    const hasAmount = existingCols.includes('amount_paid');
+    const hasCompletedAt = existingCols.includes('completed_at');
+
+    db.exec('PRAGMA foreign_keys = OFF;');
+    try {
+      db.exec(`
+        CREATE TABLE bookings_new (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          business_id INTEGER NOT NULL,
+          customer_id INTEGER NOT NULL,
+          customer_name TEXT NOT NULL,
+          customer_email TEXT,
+          phone TEXT NOT NULL,
+          preferred_date TEXT NOT NULL,
+          message TEXT NOT NULL,
+          status TEXT NOT NULL DEFAULT 'Pending' CHECK (status IN ('Pending', 'Accepted', 'Rejected', 'Completed', 'Cancelled')),
+          amount_paid REAL,
+          completed_at TEXT,
+          created_at TEXT NOT NULL,
+          updated_at TEXT,
+          FOREIGN KEY (business_id) REFERENCES businesses(id) ON DELETE CASCADE,
+          FOREIGN KEY (customer_id) REFERENCES users(id) ON DELETE CASCADE
+        );
+        INSERT INTO bookings_new (
+          id, business_id, customer_id, customer_name, customer_email, phone, preferred_date, message, status, amount_paid, completed_at, created_at, updated_at
+        )
+        SELECT
+          id,
+          business_id,
+          customer_id,
+          customer_name,
+          ${hasEmail ? 'customer_email' : 'NULL'},
+          phone,
+          preferred_date,
+          message,
+          status,
+          ${hasAmount ? 'amount_paid' : 'NULL'},
+          ${hasCompletedAt ? 'completed_at' : 'NULL'},
+          created_at,
+          ${hasUpdated ? 'updated_at' : 'created_at'}
+        FROM bookings;
+        DROP TABLE bookings;
+        ALTER TABLE bookings_new RENAME TO bookings;
+      `);
+    } finally {
+      db.exec('PRAGMA foreign_keys = ON;');
+    }
+  } else {
+    const bkCols = db.prepare('PRAGMA table_info(bookings)').all() as Array<{ name: string }>;
+    if (!bkCols.some((c) => c.name === 'customer_email')) {
+      db.exec('ALTER TABLE bookings ADD COLUMN customer_email TEXT;');
+    }
+    if (!bkCols.some((c) => c.name === 'updated_at')) {
+      db.exec('ALTER TABLE bookings ADD COLUMN updated_at TEXT;');
+    }
+    if (!bkCols.some((c) => c.name === 'amount_paid')) {
+      db.exec('ALTER TABLE bookings ADD COLUMN amount_paid REAL;');
+    }
+    if (!bkCols.some((c) => c.name === 'completed_at')) {
+      db.exec('ALTER TABLE bookings ADD COLUMN completed_at TEXT;');
+    }
+  }
+
+  const notifCols = db.prepare('PRAGMA table_info(notifications)').all() as Array<{ name: string }>;
+  if (!notifCols.some((c) => c.name === 'title')) {
+    db.exec("ALTER TABLE notifications ADD COLUMN title TEXT NOT NULL DEFAULT 'Service Update';");
+  }
+  if (!notifCols.some((c) => c.name === 'type')) {
+    db.exec("ALTER TABLE notifications ADD COLUMN type TEXT NOT NULL DEFAULT 'new_request';");
   }
 }
 
@@ -162,20 +295,27 @@ function migrateSeedShopHours(db: DatabaseSync): void {
       AND close_time = ?
   `);
 
+  const backfillWeeklyStmt = db.prepare(`
+    UPDATE businesses
+    SET weekly_hours = ?
+    WHERE name = ?
+      AND (weekly_hours IS NULL OR weekly_hours = '')
+  `);
+
   for (const spec of SEED_DEMO_HOURS) {
     if (
-      spec.open_time === spec.legacyOpenTime &&
-      spec.close_time === spec.legacyCloseTime
+      spec.open_time !== spec.legacyOpenTime ||
+      spec.close_time !== spec.legacyCloseTime
     ) {
-      continue;
+      updateHoursStmt.run(
+        spec.open_time,
+        spec.close_time,
+        spec.shopName,
+        spec.legacyOpenTime,
+        spec.legacyCloseTime
+      );
     }
-    updateHoursStmt.run(
-      spec.open_time,
-      spec.close_time,
-      spec.shopName,
-      spec.legacyOpenTime,
-      spec.legacyCloseTime
-    );
+    backfillWeeklyStmt.run(JSON.stringify(spec.weekly_hours), spec.shopName);
   }
 }
 
@@ -429,8 +569,8 @@ function seedInitialData(db: DatabaseSync): void {
 
   const insertBiz = db.prepare(`
     INSERT INTO businesses (
-      owner_id, name, category, area, phone, description, open_time, close_time, shop_image, owner_profile_image, owner_display_name, created_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      owner_id, name, category, area, phone, description, open_time, close_time, weekly_hours, shop_image, owner_profile_image, owner_display_name, created_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
   `);
 
   const businessIdsByName = new Map<string, number>();
@@ -447,6 +587,7 @@ function seedInitialData(db: DatabaseSync): void {
       biz.description,
       hourSpec?.open_time ?? biz.open_time,
       hourSpec?.close_time ?? biz.close_time,
+      hourSpec?.weekly_hours ? JSON.stringify(hourSpec.weekly_hours) : null,
       uniqueMedia?.shopImage ?? biz.shop_image,
       uniqueMedia?.ownerAvatar ?? DEFAULT_OWNER_AVATAR,
       uniqueMedia?.ownerDisplayName ?? 'Rajesh Kulkarni',
@@ -628,5 +769,140 @@ function seedInitialData(db: DatabaseSync): void {
     if (!bizId) continue;
     const createdDate = new Date(Date.now() - rev.daysAgo * 86_400_000).toISOString();
     insertReview.run(bizId, rev.customerId, rev.customerName, rev.rating, rev.comment, createdDate);
+  }
+}
+
+/**
+ * Seeds realistic bookings across all statuses (Pending, Accepted, Rejected, Cancelled, Completed)
+ * for the demo customer account (customer@localmarket.in) ONLY when bookings table is empty,
+ * so the Customer Dashboard can be explored immediately with real DB records.
+ */
+function seedInitialBookingsIfEmpty(db: DatabaseSync): void {
+  const customer = db
+    .prepare("SELECT id, name, email, phone, address FROM users WHERE LOWER(email) = 'customer@localmarket.in'")
+    .get() as
+    | { id: number; name: string; email: string; phone: string | null; address: string | null }
+    | undefined;
+  if (!customer) return;
+
+  if (!customer.phone || !customer.address) {
+    db.prepare(
+      "UPDATE users SET phone = COALESCE(NULLIF(phone, ''), ?), address = COALESCE(NULLIF(address, ''), ?) WHERE id = ?"
+    ).run('+91 98204 55109', '402 Maple Residency, Indiranagar, Bengaluru', customer.id);
+  }
+
+  const countRow = db
+    .prepare('SELECT COUNT(*) AS count FROM bookings WHERE customer_id = ?')
+    .get(customer.id) as { count: number } | undefined;
+  if (countRow && countRow.count >= 3) {
+    return;
+  }
+
+  const bizIdByName = (name: string): number | null => {
+    const row = db.prepare('SELECT id FROM businesses WHERE name = ?').get(name) as
+      | { id: number }
+      | undefined;
+    return row ? row.id : null;
+  };
+
+  const now = Date.now();
+  const sampleBookings: Array<{
+    businessName: string;
+    preferredDate: string;
+    message: string;
+    status: 'Pending' | 'Accepted' | 'Rejected' | 'Completed' | 'Cancelled';
+    amountPaid: number | null;
+    daysAgo: number;
+    completedDaysAgo?: number;
+  }> = [
+    {
+      businessName: 'Shree Ganesh Electricals',
+      preferredDate: '12 Dec 2026, 10:30 AM',
+      message: 'Inverter battery checkup and replacing two faulty MCB switches in the living room.',
+      status: 'Completed',
+      amountPaid: 850,
+      daysAgo: 10,
+      completedDaysAgo: 9,
+    },
+    {
+      businessName: 'QuickFix Plumbing Works',
+      preferredDate: '15 Dec 2026, 02:00 PM',
+      message: 'Kitchen sink mixer tap dripping and under-sink PVC joint replacement.',
+      status: 'Completed',
+      amountPaid: 650,
+      daysAgo: 7,
+      completedDaysAgo: 6,
+    },
+    {
+      businessName: 'TechZone Repair Studio',
+      preferredDate: '18 Dec 2026, 04:00 PM',
+      message: 'Laptop SSD health check and thermal paste servicing.',
+      status: 'Completed',
+      amountPaid: 1400,
+      daysAgo: 4,
+      completedDaysAgo: 3,
+    },
+    {
+      businessName: 'Highway Auto Care',
+      preferredDate: '23 Dec 2026, 11:00 AM',
+      message: 'Routine scooter engine oil change, brake adjustment, and tire pressure check.',
+      status: 'Accepted',
+      amountPaid: null,
+      daysAgo: 2,
+    },
+    {
+      businessName: 'Sparkle Wash & Iron',
+      preferredDate: '24 Dec 2026, 05:30 PM',
+      message: 'Doorstep pickup for 2 woollen blazers and 3 formal shirts (dry clean & steam press).',
+      status: 'Pending',
+      amountPaid: null,
+      daysAgo: 1,
+    },
+    {
+      businessName: "Style Hub Men's Salon",
+      preferredDate: '14 Dec 2026, 06:00 PM',
+      message: 'Haircut and grooming appointment request.',
+      status: 'Rejected',
+      amountPaid: null,
+      daysAgo: 8,
+    },
+    {
+      businessName: 'Petal & Gift Corner',
+      preferredDate: '16 Dec 2026, 09:00 AM',
+      message: 'Urgent morning bouquet delivery (plans changed, cancelled).',
+      status: 'Cancelled',
+      amountPaid: null,
+      daysAgo: 6,
+    },
+  ];
+
+  const insertBooking = db.prepare(`
+    INSERT INTO bookings (
+      business_id, customer_id, customer_name, customer_email, phone, preferred_date, message, status, amount_paid, completed_at, created_at, updated_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+  `);
+
+  for (const item of sampleBookings) {
+    const bizId = bizIdByName(item.businessName);
+    if (!bizId) continue;
+    const createdIso = new Date(now - item.daysAgo * 86_400_000).toISOString();
+    const completedIso =
+      item.status === 'Completed' && item.completedDaysAgo !== undefined
+        ? new Date(now - item.completedDaysAgo * 86_400_000).toISOString()
+        : null;
+    insertBooking.run(
+      bizId,
+      customer.id,
+      customer.name,
+      customer.email,
+      customer.phone || '+91 98204 55109',
+      item.preferredDate,
+      item.message,
+      item.status,
+      item.amountPaid,
+      completedIso,
+      createdIso,
+      completedIso || createdIso
+    );
   }
 }

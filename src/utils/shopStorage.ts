@@ -123,6 +123,7 @@ export function migrateLegacyStoredShops(shops: Business[]): {
       }
     }
 
+    let nextWeeklyHours = shop.weekly_hours;
     if (seedHours) {
       const missingHours = !nextOpenTime || !nextCloseTime;
       const matchesLegacyDefault =
@@ -134,6 +135,11 @@ export function migrateLegacyStoredShops(shops: Business[]): {
       if (missingHours || matchesLegacyDefault) {
         nextOpenTime = seedHours.open_time;
         nextCloseTime = seedHours.close_time;
+        changed = true;
+      }
+
+      if (!nextWeeklyHours) {
+        nextWeeklyHours = seedHours.weekly_hours;
         changed = true;
       }
     }
@@ -151,6 +157,7 @@ export function migrateLegacyStoredShops(shops: Business[]): {
       ...cleanShop,
       open_time: nextOpenTime,
       close_time: nextCloseTime,
+      weekly_hours: nextWeeklyHours ?? null,
       shop_image: nextShopImage,
       owner_profile_image: nextOwnerAvatar,
       owner_name: nextOwnerName,
@@ -292,7 +299,12 @@ export function filterShopsClient(
     category?: string;
     openNowOnly?: boolean;
     now?: Date;
-    isOpenFn: (openTime: string, closeTime: string, now?: Date) => boolean;
+    isOpenFn: (
+      openTime: string,
+      closeTime: string,
+      now?: Date,
+      weeklyHours?: Business['weekly_hours']
+    ) => boolean;
   }
 ): Business[] {
   const query = (options.search || '').trim().toLowerCase();
@@ -311,7 +323,10 @@ export function filterShopsClient(
       }
     }
 
-    if (options.openNowOnly && !options.isOpenFn(shop.open_time, shop.close_time, now)) {
+    if (
+      options.openNowOnly &&
+      !options.isOpenFn(shop.open_time, shop.close_time, now, shop.weekly_hours)
+    ) {
       return false;
     }
 

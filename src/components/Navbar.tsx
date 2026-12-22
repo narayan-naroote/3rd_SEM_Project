@@ -1,7 +1,8 @@
 import { useEffect, useRef, useState } from 'react';
-import { Bell, CheckCheck, Clock, LogOut, Store } from 'lucide-react';
+import { Bell, CheckCheck, Clock, LogOut } from 'lucide-react';
 import { getCurrentIstTime } from '../utils/timeIst';
 import type { AuthUser, Notification } from '../types/marketplace';
+import { BrandLogo } from './BrandLogo';
 
 export type AppPage = 'landing' | 'about' | 'customer' | 'owner' | 'auth';
 
@@ -62,13 +63,46 @@ export function Navbar({
   function formatNotificationTime(isoOrSqlTime: string): string {
     const parsed = new Date(isoOrSqlTime.includes('T') ? isoOrSqlTime : `${isoOrSqlTime}Z`);
     if (Number.isNaN(parsed.getTime())) return isoOrSqlTime;
-    return parsed.toLocaleString('en-IN', {
+    return `${parsed.toLocaleString('en-IN', {
+      timeZone: 'Asia/Kolkata',
       day: 'numeric',
       month: 'short',
+      year: 'numeric',
       hour: 'numeric',
       minute: '2-digit',
       hour12: true,
-    });
+    })} IST`;
+  }
+
+  function getNotificationBadge(type?: Notification['type']): { label: string; className: string } {
+    switch (type) {
+      case 'request_accepted':
+        return {
+          label: 'Accepted',
+          className: 'bg-emerald-50 text-emerald-700 border-emerald-200',
+        };
+      case 'request_rejected':
+        return {
+          label: 'Rejected',
+          className: 'bg-red-50 text-red-700 border-red-200',
+        };
+      case 'request_completed':
+        return {
+          label: 'Completed',
+          className: 'bg-blue-50 text-blue-700 border-blue-200',
+        };
+      case 'request_cancelled':
+        return {
+          label: 'Cancelled',
+          className: 'bg-slate-100 text-slate-600 border-slate-200',
+        };
+      case 'new_request':
+      default:
+        return {
+          label: 'New Request',
+          className: 'bg-amber-50 text-amber-800 border-amber-200',
+        };
+    }
   }
 
   const navLinkClass = (page: AppPage) =>
@@ -81,16 +115,14 @@ export function Navbar({
   return (
     <header className="sticky top-0 z-30 bg-white/95 backdrop-blur border-b border-slate-200 shadow-sm">
       <div className="max-w-6xl mx-auto px-4 sm:px-6 h-16 flex items-center justify-between gap-4 lg:gap-8">
-        {/* Top-Left Brand Wordmark with Store Icon */}
+        {/* Extreme-Left Unified Brand Identity: Icon + LOCORA */}
         <button
           type="button"
           onClick={() => onNavigate('landing')}
-          className="inline-flex items-center gap-2 text-base sm:text-lg font-bold tracking-tight text-slate-900 hover:text-blue-700 transition-colors whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 rounded"
+          aria-label="LOCORA — Home"
+          className="inline-flex items-center whitespace-nowrap shrink-0 rounded-lg py-1 transition-opacity hover:opacity-85 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600"
         >
-          <span className="w-8 h-8 rounded-lg bg-blue-700 text-white flex items-center justify-center shrink-0">
-            <Store className="w-4 h-4" aria-hidden="true" />
-          </span>
-          <span>Local Business Market Place</span>
+          <BrandLogo variant="full" size="md" />
         </button>
 
         {/* Exact Order: Home | About Us | Customer Portal | Owner Portal */}
@@ -192,6 +224,7 @@ export function Navbar({
                     ) : (
                       notifications.map((notif) => {
                         const isUnread = notif.is_read === 0;
+                        const badge = getNotificationBadge(notif.type);
                         return (
                           <button
                             key={notif.id}
@@ -199,13 +232,27 @@ export function Navbar({
                             onClick={() => {
                               if (isUnread) onMarkNotificationRead(notif.id);
                             }}
-                            className={`w-full text-left px-4 py-3 transition-colors space-y-1 ${
+                            className={`w-full text-left px-4 py-3 transition-colors space-y-1.5 ${
                               isUnread ? 'bg-blue-50/70 hover:bg-blue-50' : 'hover:bg-slate-50'
                             }`}
                           >
+                            <div className="flex items-center justify-between gap-2">
+                              <span
+                                className={`text-xs font-bold truncate ${
+                                  isUnread ? 'text-slate-900' : 'text-slate-700'
+                                }`}
+                              >
+                                {notif.title || badge.label}
+                              </span>
+                              <span
+                                className={`inline-flex items-center px-1.5 py-0.5 rounded text-[10px] font-semibold border whitespace-nowrap shrink-0 ${badge.className}`}
+                              >
+                                {badge.label}
+                              </span>
+                            </div>
                             <p
                               className={`text-xs leading-relaxed ${
-                                isUnread ? 'font-semibold text-slate-900' : 'text-slate-600'
+                                isUnread ? 'font-medium text-slate-800' : 'text-slate-600'
                               }`}
                             >
                               {notif.message}

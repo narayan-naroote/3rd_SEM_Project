@@ -2,9 +2,16 @@ import { useState } from 'react';
 import { ArrowRight, Clock, Heart, MapPin, Search, Star, Store } from 'lucide-react';
 import { idsMatch } from '../utils/shopStorage';
 import { getCurrentIstTime, getShopStatusSummary } from '../utils/timeIst';
-import type { Business, ShopId } from '../types/marketplace';
+import type {
+  AuthUser,
+  BookingStatus,
+  Business,
+  Notification,
+  ShopId,
+} from '../types/marketplace';
 import type { AppPage } from './Navbar';
 import { OwnerAvatar } from './OwnerAvatar';
+import { OwnerRequestNotifications } from './OwnerRequestNotifications';
 import { SearchAutocomplete } from './SearchAutocomplete';
 import { ShopImage } from './ShopImage';
 
@@ -13,6 +20,13 @@ interface LandingPageProps {
   loadingShops: boolean;
   nowTick: Date;
   favoriteIds: ShopId[];
+  user?: AuthUser | null;
+  notifications?: Notification[];
+  unreadCount?: number;
+  updatingBookingId?: ShopId | null;
+  onMarkNotificationRead?: (id: number) => void;
+  onMarkAllNotificationsRead?: () => void;
+  onUpdateBookingStatus?: (bookingId: ShopId, status: BookingStatus) => void;
   onToggleFavorite: (businessId: ShopId) => void;
   onNavigate: (page: AppPage) => void;
   onOpenAuthWithRole: (role: 'customer' | 'owner') => void;
@@ -42,6 +56,13 @@ export function LandingPage({
   loadingShops,
   nowTick,
   favoriteIds,
+  user = null,
+  notifications = [],
+  unreadCount = 0,
+  updatingBookingId = null,
+  onMarkNotificationRead,
+  onMarkAllNotificationsRead,
+  onUpdateBookingStatus,
   onToggleFavorite,
   onNavigate,
   onOpenAuthWithRole,
@@ -50,6 +71,10 @@ export function LandingPage({
 }: LandingPageProps) {
   const [heroSearch, setHeroSearch] = useState('');
   const istClock = getCurrentIstTime(nowTick).formattedTime;
+  const isOwner = user?.role === 'owner';
+  const ownedBusinessCount = isOwner
+    ? shops.filter((s) => String(s.owner_id) === String(user.id)).length
+    : 0;
 
   return (
     <main className="max-w-6xl mx-auto px-4 sm:px-6 py-8 sm:py-12 space-y-14">
@@ -62,7 +87,7 @@ export function LandingPage({
               <span className="tabular-nums">Live IST Status · {istClock}</span>
             </p>
             <h1 className="text-3xl sm:text-5xl font-bold tracking-tight text-slate-900 leading-[1.12] [text-wrap:balance]">
-              Local Business Market Place
+              Local Business <span className="text-[#4ADE80]">Market Place</span>
             </h1>
             <p className="text-base sm:text-lg text-slate-600">
               Find trusted local shops and services near you
@@ -99,6 +124,22 @@ export function LandingPage({
           </div>
         </div>
       </section>
+
+      {/* OWNER-ONLY: Unified All-Business Request Notifications on Home Page */}
+      {isOwner && onMarkNotificationRead && onMarkAllNotificationsRead && onUpdateBookingStatus && (
+        <OwnerRequestNotifications
+          notifications={notifications}
+          unreadCount={unreadCount}
+          ownedBusinessCount={ownedBusinessCount}
+          updatingBookingId={updatingBookingId}
+          heading="All Business Request Notifications"
+          compact
+          onMarkRead={onMarkNotificationRead}
+          onMarkAllRead={onMarkAllNotificationsRead}
+          onUpdateStatus={onUpdateBookingStatus}
+          onOpenOwnerPortal={() => onNavigate('owner')}
+        />
+      )}
 
       {/* 2. ALL LOCAL SHOPS & SERVICES GRID (15+ DIVERSE SHOPS) */}
       <section aria-labelledby="all-shops-heading" className="space-y-6">
@@ -143,7 +184,12 @@ export function LandingPage({
         ) : (
           <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6">
             {shops.map((shop) => {
-              const statusSummary = getShopStatusSummary(shop.open_time, shop.close_time, nowTick);
+              const statusSummary = getShopStatusSummary(
+                shop.open_time,
+                shop.close_time,
+                nowTick,
+                shop.weekly_hours
+              );
               const { isOpen } = statusSummary;
               const isFavorited = favoriteIds.some((favId) => idsMatch(favId, shop.id));
 
@@ -185,20 +231,33 @@ export function LandingPage({
                     </div>
 
                     <div className="p-5 space-y-2.5">
-                      {/* Title + Unified Live IST Open/Closed Timing Badge */}
+                      {/* Title + Crisp Live IST OPEN NOW / CLOSED Badge & Today's Hours */}
                       <div className="space-y-1.5">
                         <h3 className="text-base font-bold text-slate-900 leading-snug">
                           {shop.name}
                         </h3>
-                        <span
-                          className={`inline-flex items-center px-2 py-0.5 rounded-md text-xs font-semibold border whitespace-nowrap tabular-nums ${
-                            isOpen
-                              ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
-                              : 'bg-red-50 text-red-700 border-red-200'
-                          }`}
-                        >
-                          {statusSummary.badgeLabel}
-                        </span>
+                        <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
+                          <span
+                            className={`inline-flex items-center gap-1.5 px-2 py-0.5 rounded-md text-[11px] font-bold tracking-wide border whitespace-nowrap ${
+                              isOpen
+                                ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                                : 'bg-red-50 text-red-700 border-red-200'
+                            }`}
+                          >
+                            <span
+                              className={`w-1.5 h-1.5 rounded-full ${
+                                isOpen ? 'bg-emerald-600' : 'bg-red-600'
+                              }`}
+                              aria-hidden="true"
+                            />
+                            {statusSummary.badgeLabel}
+                          </span>
+                          <span className="text-xs text-slate-600 font-medium tabular-nums">
+                            {statusSummary.isClosedToday
+                              ? statusSummary.statusDetail
+                              : statusSummary.hoursLabel}
+                          </span>
+                        </div>
                       </div>
 
                       {/* Category Badge + Area + Star Rating */}

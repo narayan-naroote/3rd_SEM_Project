@@ -13,16 +13,28 @@ import {
   getShopById,
   idsMatch,
 } from '../utils/shopStorage';
-import { getCurrentIstTime, getShopLiveStatus, getShopStatusSummary } from '../utils/timeIst';
+import {
+  DAY_LABELS,
+  DAY_ORDER_MON_FIRST,
+  getCurrentIstTime,
+  getShopLiveStatus,
+  getShopStatusSummary,
+} from '../utils/timeIst';
 import {
   BUSINESS_CATEGORIES,
   type AuthUser,
   type Booking,
   type BookingStatus,
   type Business,
+  type DayOfWeekKey,
+  type EmailDeliveryResult,
+  type Notification,
   type ShopId,
+  type WeeklyHours,
 } from '../types/marketplace';
 import { OwnerAvatar } from './OwnerAvatar';
+import { OwnerProfileSettings } from './OwnerProfileSettings';
+import { OwnerRequestNotifications } from './OwnerRequestNotifications';
 import { ShopImage } from './ShopImage';
 
 interface OwnerPortalProps {
@@ -30,11 +42,23 @@ interface OwnerPortalProps {
   token: string | null;
   allShops: Business[];
   nowTick: Date;
+  liveBookingEvent?: { seq: number; booking: Booking } | null;
+  notifications?: Notification[];
+  unreadCount?: number;
+  updatingBookingId?: ShopId | null;
+  onMarkNotificationRead?: (id: number) => void;
+  onMarkAllNotificationsRead?: () => void;
+  onUpdateBookingStatus?: (bookingId: ShopId, status: BookingStatus) => void;
   onShopCreated: (shop: Business) => void;
   onShopUpdated: (shop: Business) => void;
   onShopDeleted: (shopId: ShopId) => void;
+  onUserUpdated?: (user: AuthUser) => void;
   onRequireOwnerAuth: () => void;
-  onStatusUpdated?: (status: BookingStatus, customerName: string) => void;
+  onStatusUpdated?: (
+    status: BookingStatus,
+    customerName: string,
+    emailStatus?: EmailDeliveryResult
+  ) => void;
 }
 
 interface BusinessFormState {
@@ -45,6 +69,14 @@ interface BusinessFormState {
   description: string;
   open_time: string;
   close_time: string;
+}
+
+function buildUniformWeeklyHours(open: string, close: string): WeeklyHours {
+  const result: WeeklyHours = {};
+  for (const day of DAY_ORDER_MON_FIRST) {
+    result[day] = { open, close, closed: false };
+  }
+  return result;
 }
 
 const INITIAL_FORM_STATE: BusinessFormState = {
@@ -68,12 +100,21 @@ export function OwnerPortal({
   token,
   allShops,
   nowTick,
+  liveBookingEvent,
+  notifications,
+  unreadCount = 0,
+  updatingBookingId: externalUpdatingBookingId,
+  onMarkNotificationRead,
+  onMarkAllNotificationsRead,
+  onUpdateBookingStatus,
   onShopCreated,
   onShopUpdated,
   onShopDeleted,
+  onUserUpdated,
   onRequireOwnerAuth,
   onStatusUpdated,
 }: OwnerPortalProps) {
+  const [activeTab, setActiveTab] = useState<'dashboard' | 'profile'>('dashboard');
   const [bookings, setBookings] = useState<Booking[]>([]);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -81,6 +122,10 @@ export function OwnerPortal({
   const [showForm, setShowForm] = useState(false);
   const [editingBusinessId, setEditingBusinessId] = useState<ShopId | null>(null);
   const [formState, setFormState] = useState<BusinessFormState>(INITIAL_FORM_STATE);
+  const [useCustomWeeklyHours, setUseCustomWeeklyHours] = useState(false);
+  const [weeklyHoursState, setWeeklyHoursState] = useState<WeeklyHours>(() =>
+    buildUniformWeeklyHours(INITIAL_FORM_STATE.open_time, INITIAL_FORM_STATE.close_time)
+  );
 
   // Image upload & preview states
   const [shopImageFile, setShopImageFile] = useState<File | null>(null);
@@ -98,13 +143,9 @@ export function OwnerPortal({
 
   const isOwnerAuthenticated = Boolean(user && user.role === 'owner' && token);
 
-  // Derive the owner's businesses directly from the persistent shared shops list
+  // Derive the owner's businesses strictly by owner_id so owners never see other owners' shops
   const businesses = user
-    ? allShops.filter(
-        (biz) =>
-          biz.owner_id === user.id ||
-          (biz.owner_name && biz.owner_name.toLowerCase() === user.name.toLowerCase())
-      )
+    ? allShops.filter((biz) => String(biz.owner_id) === String(user.id))
     : [];
 
   // Revoke object URLs created for image previews on unmount/change
@@ -126,11 +167,7 @@ export function OwnerPortal({
     setError(null);
     const ownedShopIds = new Set(
       allShops
-        .filter(
-          (biz) =>
-            String(biz.owner_id) === String(user.id) ||
-            (biz.owner_name && biz.owner_name.toLowerCase() === user.name.toLowerCase())
-        )
+        .filter((biz) => String(biz.owner_id) === String(user.id))
         .map((biz) => String(biz.id))
     );
     const localMatchingBookings = loadBookingsFromStorage().filter((bk) =>
@@ -160,9 +197,28 @@ export function OwnerPortal({
     }
   }, [isOwnerAuthenticated, loadOwnerBookings]);
 
+  // Apply live SSE booking events immediately without requiring a page refresh
+  useEffect(() => {
+    if (!liveBookingEvent || !user || user.role !== 'owner') return;
+    const incoming = liveBookingEvent.booking;
+    const ownedShopIds = new Set(
+      allShops
+        .filter((biz) => String(biz.owner_id) === String(user.id))
+        .map((biz) => String(biz.id))
+    );
+    if (!ownedShopIds.has(String(incoming.business_id))) return;
+
+    setBookings((prev) => mergeBookings([incoming], prev));
+    updateBookingStatusInStorage(incoming.id, incoming.status);
+  }, [liveBookingEvent, user, allShops]);
+
   function openAddForm() {
     setEditingBusinessId(null);
     setFormState(INITIAL_FORM_STATE);
+    setUseCustomWeeklyHours(false);
+    setWeeklyHoursState(
+      buildUniformWeeklyHours(INITIAL_FORM_STATE.open_time, INITIAL_FORM_STATE.close_time)
+    );
     setShopImageFile(null);
     setShopImagePreview(
       pickFallbackShopImage(INITIAL_FORM_STATE.category, allShops.map((s) => s.shop_image))
@@ -186,6 +242,18 @@ export function OwnerPortal({
       open_time: business.open_time,
       close_time: business.close_time,
     });
+    const baseWeekly = buildUniformWeeklyHours(business.open_time, business.close_time);
+    if (business.weekly_hours) {
+      for (const day of DAY_ORDER_MON_FIRST) {
+        if (business.weekly_hours[day]) {
+          baseWeekly[day] = { ...business.weekly_hours[day] };
+        }
+      }
+      setUseCustomWeeklyHours(true);
+    } else {
+      setUseCustomWeeklyHours(false);
+    }
+    setWeeklyHoursState(baseWeekly);
     setShopImageFile(null);
     setShopImagePreview(
       business.shop_image || pickFallbackShopImage(business.category, allShops.map((s) => s.shop_image))
@@ -197,6 +265,21 @@ export function OwnerPortal({
     );
     setShowForm(true);
     setError(null);
+  }
+
+  function updateDayHour(
+    day: DayOfWeekKey,
+    patch: Partial<{ open: string; close: string; closed: boolean }>
+  ) {
+    setWeeklyHoursState((prev) => ({
+      ...prev,
+      [day]: {
+        open: prev[day]?.open ?? formState.open_time,
+        close: prev[day]?.close ?? formState.close_time,
+        closed: prev[day]?.closed ?? false,
+        ...patch,
+      },
+    }));
   }
 
   function handleShopImageChange(event: ChangeEvent<HTMLInputElement>) {
@@ -235,6 +318,11 @@ export function OwnerPortal({
       formData.append('description', formState.description);
       formData.append('open_time', formState.open_time);
       formData.append('close_time', formState.close_time);
+      const nextWeeklyHoursPayload = useCustomWeeklyHours ? weeklyHoursState : null;
+      formData.append(
+        'weekly_hours',
+        nextWeeklyHoursPayload ? JSON.stringify(nextWeeklyHoursPayload) : ''
+      );
 
       if (shopImageFile) {
         formData.append('shop_image', shopImageFile);
@@ -279,6 +367,7 @@ export function OwnerPortal({
               description: formState.description.trim(),
               open_time: formState.open_time.trim(),
               close_time: formState.close_time.trim(),
+              weekly_hours: nextWeeklyHoursPayload,
               shop_image:
                 compressedShopImage ??
                 existingLocal.shop_image ??
@@ -330,6 +419,7 @@ export function OwnerPortal({
             description: formState.description.trim(),
             open_time: formState.open_time.trim(),
             close_time: formState.close_time.trim(),
+            weekly_hours: nextWeeklyHoursPayload,
             shop_image: compressedShopImage ?? dynamicShopFallback,
             owner_profile_image: compressedOwnerAvatar ?? dynamicOwnerFallback,
             average_rating: null,
@@ -374,19 +464,19 @@ export function OwnerPortal({
     setUpdatingBookingId(bookingId);
     setError(null);
     try {
-      const res = await apiRequest<{ booking: Booking }>(
-        `/api/bookings/${encodeURIComponent(String(bookingId))}/status`,
-        {
-          method: 'PATCH',
-          token,
-          body: { status },
-        }
-      );
+      const res = await apiRequest<{
+        booking: Booking;
+        emailStatus?: EmailDeliveryResult;
+      }>(`/api/bookings/${encodeURIComponent(String(bookingId))}/status`, {
+        method: 'PATCH',
+        token,
+        body: { status },
+      });
       updateBookingStatusInStorage(bookingId, res.booking.status);
       setBookings((prev) =>
         prev.map((item) => (idsMatch(item.id, bookingId) ? res.booking : item))
       );
-      onStatusUpdated?.(status, res.booking.customer_name);
+      onStatusUpdated?.(status, res.booking.customer_name, res.emailStatus);
     } catch (err) {
       const targetBooking = bookings.find((item) => idsMatch(item.id, bookingId));
       const errMsg = err instanceof Error ? err.message : '';
@@ -435,39 +525,73 @@ export function OwnerPortal({
 
   const istClock = getCurrentIstTime(nowTick).formattedTime;
   const openCount = businesses.filter(
-    (b) => getShopLiveStatus(b.open_time, b.close_time, nowTick) === 'Open'
+    (b) => getShopLiveStatus(b.open_time, b.close_time, nowTick, b.weekly_hours) === 'Open'
   ).length;
   const pendingCount = bookings.filter((bk) => bk.status === 'Pending').length;
   const completedCount = bookings.filter((bk) => bk.status === 'Completed').length;
 
   return (
     <main className="max-w-6xl mx-auto px-4 sm:px-6 py-8 sm:py-10 space-y-8">
-      {/* Header */}
-      <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-4 border-b border-slate-200 pb-6">
-        <div className="space-y-1">
-          <h1 className="text-2xl sm:text-3xl font-bold tracking-tight text-slate-900">
-            Business Owner Dashboard
-          </h1>
-          <p className="text-sm text-slate-600">
-            Manage your shops, upload shop and owner photos, update IST hours, and track customer
-            requests.
-          </p>
+      {/* Header with Live Owner Profile Picture */}
+      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 border-b border-slate-200 pb-6">
+        <div className="flex items-center gap-4 min-w-0">
+          <OwnerAvatar
+            src={user?.profile_image || businesses[0]?.owner_profile_image}
+            name={user?.name || 'Business Owner'}
+            sizeClass="w-12 h-12 shrink-0"
+          />
+          <div className="space-y-0.5 min-w-0">
+            <h1 className="text-2xl sm:text-3xl font-bold tracking-tight text-slate-900 truncate">
+              Business Owner Dashboard
+            </h1>
+            <p className="text-sm text-slate-600 truncate">
+              Welcome back, <span className="font-semibold text-slate-800">{user?.name}</span> ·
+              Manage shops, profile photo, hours, and requests.
+            </p>
+          </div>
         </div>
 
-        <div className="flex flex-wrap items-center gap-4">
+        <div className="flex flex-wrap items-center gap-3 shrink-0">
           <div className="inline-flex items-center gap-1.5 text-xs font-mono tabular-nums text-slate-600">
             <Clock className="w-3.5 h-3.5 text-slate-500" aria-hidden="true" />
             <span>{istClock}</span>
           </div>
 
-          <button
-            type="button"
-            onClick={openAddForm}
-            className="inline-flex items-center justify-center gap-2 px-4 py-2.5 text-sm font-semibold text-white bg-blue-700 hover:bg-blue-800 rounded-lg shadow-sm transition-colors whitespace-nowrap shrink-0"
-          >
-            <Plus className="w-4 h-4" aria-hidden="true" />
-            <span>Register / Add Shop</span>
-          </button>
+          <div className="inline-flex items-center gap-1 p-1 bg-slate-100 rounded-lg">
+            <button
+              type="button"
+              onClick={() => setActiveTab('dashboard')}
+              className={`px-3 py-1.5 text-xs sm:text-sm font-medium rounded-md transition-colors whitespace-nowrap ${
+                activeTab === 'dashboard'
+                  ? 'bg-white text-slate-900 shadow-sm'
+                  : 'text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              Dashboard &amp; Listings
+            </button>
+            <button
+              type="button"
+              onClick={() => setActiveTab('profile')}
+              className={`px-3 py-1.5 text-xs sm:text-sm font-medium rounded-md transition-colors whitespace-nowrap ${
+                activeTab === 'profile'
+                  ? 'bg-white text-slate-900 shadow-sm'
+                  : 'text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              Profile &amp; Business Settings
+            </button>
+          </div>
+
+          {activeTab === 'dashboard' && (
+            <button
+              type="button"
+              onClick={openAddForm}
+              className="inline-flex items-center justify-center gap-2 px-4 py-2 text-sm font-semibold text-white bg-blue-700 hover:bg-blue-800 rounded-lg shadow-sm transition-colors whitespace-nowrap shrink-0"
+            >
+              <Plus className="w-4 h-4" aria-hidden="true" />
+              <span>Register / Add Shop</span>
+            </button>
+          )}
         </div>
       </div>
 
@@ -480,8 +604,27 @@ export function OwnerPortal({
         </div>
       )}
 
-      {/* 4-Column Summary Strip */}
-      <section className="grid grid-cols-2 lg:grid-cols-4 bg-white border border-slate-200 rounded-xl divide-y lg:divide-y-0 lg:divide-x divide-slate-200">
+      {activeTab === 'profile' && user && token ? (
+        <OwnerProfileSettings
+          user={user}
+          token={token}
+          primaryBusiness={businesses[0] ?? null}
+          onSaved={(updatedUser, updatedBusiness) => {
+            onUserUpdated?.(updatedUser);
+            if (updatedBusiness) {
+              const exists = allShops.some((s) => idsMatch(s.id, updatedBusiness.id));
+              if (exists) {
+                onShopUpdated(updatedBusiness);
+              } else {
+                onShopCreated(updatedBusiness);
+              }
+            }
+          }}
+        />
+      ) : (
+        <>
+          {/* 4-Column Summary Strip */}
+          <section className="grid grid-cols-2 lg:grid-cols-4 bg-white border border-slate-200 rounded-xl divide-y lg:divide-y-0 lg:divide-x divide-slate-200">
         <div className="p-5 space-y-1">
           <p className="text-xs font-medium text-slate-500">Your Businesses</p>
           <p className="text-2xl font-bold text-slate-900 tabular-nums">{businesses.length}</p>
@@ -708,6 +851,91 @@ export function OwnerPortal({
               </div>
             </div>
 
+            {/* Optional Per-Day Weekly Schedule (IST) */}
+            <div className="space-y-3 p-4 bg-slate-50 border border-slate-200 rounded-xl">
+              <label className="flex items-center justify-between gap-3 cursor-pointer">
+                <div>
+                  <span className="block text-sm font-semibold text-slate-800">
+                    Different hours by day of the week
+                  </span>
+                  <span className="block text-xs text-slate-500">
+                    Enable to set Sunday hours, weekly holidays, or overnight shifts (IST).
+                  </span>
+                </div>
+                <input
+                  type="checkbox"
+                  checked={useCustomWeeklyHours}
+                  onChange={(e) => {
+                    const checked = e.target.checked;
+                    setUseCustomWeeklyHours(checked);
+                    if (checked) {
+                      setWeeklyHoursState((prev) => ({
+                        ...buildUniformWeeklyHours(formState.open_time, formState.close_time),
+                        ...prev,
+                      }));
+                    }
+                  }}
+                  className="w-4 h-4 accent-blue-700 shrink-0"
+                />
+              </label>
+
+              {useCustomWeeklyHours && (
+                <div className="pt-2 border-t border-slate-200 space-y-2">
+                  {DAY_ORDER_MON_FIRST.map((dayKey) => {
+                    const dayEntry = weeklyHoursState[dayKey] ?? {
+                      open: formState.open_time,
+                      close: formState.close_time,
+                      closed: false,
+                    };
+                    return (
+                      <div
+                        key={dayKey}
+                        className="grid grid-cols-12 gap-2 items-center text-xs sm:text-sm"
+                      >
+                        <span className="col-span-4 sm:col-span-3 font-medium text-slate-700">
+                          {DAY_LABELS[dayKey]}
+                        </span>
+                        <label className="col-span-3 sm:col-span-2 inline-flex items-center gap-1.5 text-xs text-slate-600">
+                          <input
+                            type="checkbox"
+                            checked={Boolean(dayEntry.closed)}
+                            onChange={(e) =>
+                              updateDayHour(dayKey, { closed: e.target.checked })
+                            }
+                            className="accent-red-600"
+                          />
+                          <span>Closed</span>
+                        </label>
+                        <div className="col-span-5 sm:col-span-7 flex items-center gap-2">
+                          <input
+                            type="time"
+                            disabled={Boolean(dayEntry.closed)}
+                            aria-label={`${DAY_LABELS[dayKey]} opening time`}
+                            value={dayEntry.open}
+                            onChange={(e) =>
+                              updateDayHour(dayKey, { open: e.target.value })
+                            }
+                            className="w-full px-2 py-1 text-xs bg-white border border-slate-300 rounded disabled:opacity-50"
+                          />
+                          <span className="text-slate-400">–</span>
+                          <input
+                            type="time"
+                            disabled={Boolean(dayEntry.closed)}
+                            aria-label={`${DAY_LABELS[dayKey]} closing time`}
+                            value={dayEntry.close}
+                            onChange={(e) =>
+                              updateDayHour(dayKey, { close: e.target.value })
+                            }
+                            className="w-full px-2 py-1 text-xs bg-white border border-slate-300 rounded disabled:opacity-50"
+                          />
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+
             <div className="space-y-1.5">
               <label htmlFor="biz-desc" className="block text-sm font-medium text-slate-700">
                 Service Description
@@ -772,7 +1000,8 @@ export function OwnerPortal({
               const statusSummary = getShopStatusSummary(
                 business.open_time,
                 business.close_time,
-                nowTick
+                nowTick,
+                business.weekly_hours
               );
               const { isOpen, hoursLabel } = statusSummary;
               const isConfirmingDelete = idsMatch(confirmDeleteId, business.id);
@@ -804,15 +1033,26 @@ export function OwnerPortal({
                             {business.name}
                           </h3>
                         </div>
-                        <span
-                          className={`inline-flex items-center px-2 py-0.5 rounded-md text-xs font-semibold border whitespace-nowrap tabular-nums ${
-                            isOpen
-                              ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
-                              : 'bg-red-50 text-red-700 border-red-200'
-                          }`}
-                        >
-                          {statusSummary.badgeLabel}
-                        </span>
+                        <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
+                          <span
+                            className={`inline-flex items-center gap-1.5 px-2 py-0.5 rounded-md text-[11px] font-bold tracking-wide border whitespace-nowrap ${
+                              isOpen
+                                ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                                : 'bg-red-50 text-red-700 border-red-200'
+                            }`}
+                          >
+                            <span
+                              className={`w-1.5 h-1.5 rounded-full ${
+                                isOpen ? 'bg-emerald-600' : 'bg-red-600'
+                              }`}
+                              aria-hidden="true"
+                            />
+                            {statusSummary.badgeLabel}
+                          </span>
+                          <span className="text-xs text-slate-600 font-medium tabular-nums">
+                            {statusSummary.statusDetail}
+                          </span>
+                        </div>
                       </div>
 
                       <p className="text-xs font-medium text-slate-500">
@@ -887,19 +1127,31 @@ export function OwnerPortal({
         )}
       </section>
 
-      {/* Customer Requests Section */}
-      <section className="space-y-4">
-        <h2 className="text-lg font-bold text-slate-900">Customer Requests</h2>
+      {/* Customer Requests & Unified Notifications Section */}
+      {notifications && onMarkNotificationRead && onMarkAllNotificationsRead ? (
+        <OwnerRequestNotifications
+          notifications={notifications}
+          unreadCount={unreadCount}
+          ownedBusinessCount={businesses.length}
+          updatingBookingId={externalUpdatingBookingId ?? updatingBookingId}
+          heading="Customer Requests & Notifications"
+          onMarkRead={onMarkNotificationRead}
+          onMarkAllRead={onMarkAllNotificationsRead}
+          onUpdateStatus={onUpdateBookingStatus ?? handleUpdateBookingStatus}
+        />
+      ) : (
+        <section className="space-y-4">
+          <h2 className="text-lg font-bold text-slate-900">Customer Requests</h2>
 
-        {bookings.length === 0 ? (
-          <div className="bg-white border border-slate-200 rounded-xl p-8 text-center space-y-1">
-            <p className="text-sm font-semibold text-slate-900">No incoming requests yet</p>
-            <p className="text-xs text-slate-600">
-              When customers book a slot with any of your businesses, their requests will appear
-              here.
-            </p>
-          </div>
-        ) : (
+          {bookings.length === 0 ? (
+            <div className="bg-white border border-slate-200 rounded-xl p-8 text-center space-y-1">
+              <p className="text-sm font-semibold text-slate-900">No incoming requests yet</p>
+              <p className="text-xs text-slate-600">
+                When customers book a slot with any of your businesses, their requests will appear
+                here.
+              </p>
+            </div>
+          ) : (
           <div className="bg-white border border-slate-200 rounded-xl shadow-sm divide-y divide-slate-200">
             {bookings.map((booking) => (
               <div
@@ -920,7 +1172,9 @@ export function OwnerPortal({
                           ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
                           : booking.status === 'Accepted'
                             ? 'bg-blue-50 text-blue-700 border-blue-200'
-                            : 'bg-amber-50 text-amber-800 border-amber-200'
+                            : booking.status === 'Rejected'
+                              ? 'bg-red-50 text-red-700 border-red-200'
+                              : 'bg-amber-50 text-amber-800 border-amber-200'
                       }`}
                     >
                       {booking.status}
@@ -936,16 +1190,26 @@ export function OwnerPortal({
                   <p className="text-sm text-slate-700">{booking.message}</p>
                 </div>
 
-                <div className="flex items-center gap-2 shrink-0">
+                <div className="flex flex-wrap items-center gap-2 shrink-0">
                   {booking.status === 'Pending' && (
-                    <button
-                      type="button"
-                      disabled={updatingBookingId === booking.id}
-                      onClick={() => handleUpdateBookingStatus(booking.id, 'Accepted')}
-                      className="px-3.5 py-2 text-xs font-semibold text-white bg-emerald-600 hover:bg-emerald-700 disabled:opacity-60 rounded-lg transition-colors whitespace-nowrap"
-                    >
-                      Accept Request
-                    </button>
+                    <>
+                      <button
+                        type="button"
+                        disabled={updatingBookingId === booking.id}
+                        onClick={() => handleUpdateBookingStatus(booking.id, 'Accepted')}
+                        className="px-3.5 py-2 text-xs font-semibold text-white bg-emerald-600 hover:bg-emerald-700 disabled:opacity-60 rounded-lg transition-colors whitespace-nowrap"
+                      >
+                        Accept Request
+                      </button>
+                      <button
+                        type="button"
+                        disabled={updatingBookingId === booking.id}
+                        onClick={() => handleUpdateBookingStatus(booking.id, 'Rejected')}
+                        className="px-3.5 py-2 text-xs font-semibold text-red-700 bg-red-50 hover:bg-red-100 border border-red-200 disabled:opacity-60 rounded-lg transition-colors whitespace-nowrap"
+                      >
+                        Reject Request
+                      </button>
+                    </>
                   )}
 
                   {booking.status === 'Accepted' && (
@@ -963,7 +1227,10 @@ export function OwnerPortal({
             ))}
           </div>
         )}
-      </section>
+        </section>
+      )}
+        </>
+      )}
     </main>
   );
 }
