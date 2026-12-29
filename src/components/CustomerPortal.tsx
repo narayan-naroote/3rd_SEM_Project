@@ -43,6 +43,8 @@ interface CustomerPortalProps {
   initialCategory?: string;
   initialShopId?: ShopId | null;
   initialMode?: 'browse' | 'dashboard';
+  initialSection?: CustomerDashboardSection;
+  sectionRequestSeq?: number;
   onModeChange?: (mode: 'browse' | 'dashboard') => void;
   onClearInitialShopId?: () => void;
   onRequireCustomerAuth: () => void;
@@ -72,6 +74,8 @@ export function CustomerPortal({
   initialCategory = 'All',
   initialShopId = null,
   initialMode = 'browse',
+  initialSection = 'overview',
+  sectionRequestSeq = 0,
   onModeChange,
   onClearInitialShopId,
   onRequireCustomerAuth,
@@ -80,7 +84,8 @@ export function CustomerPortal({
   onBookingSubmitted,
 }: CustomerPortalProps) {
   const [activeTab, setActiveTab] = useState<'browse' | 'dashboard'>(initialMode);
-  const [dashboardSection, setDashboardSection] = useState<CustomerDashboardSection>('overview');
+  const [dashboardSection, setDashboardSection] =
+    useState<CustomerDashboardSection>(initialSection);
   const [searchQuery, setSearchQuery] = useState(initialSearch);
   const [selectedCategory, setSelectedCategory] = useState(initialCategory || 'All');
   const [openNowOnly, setOpenNowOnly] = useState(false);
@@ -90,6 +95,14 @@ export function CustomerPortal({
   useEffect(() => {
     setActiveTab(initialMode);
   }, [initialMode]);
+
+  // Sync incoming section request (e.g. clicking "My Profile" in Navbar)
+  useEffect(() => {
+    if (sectionRequestSeq > 0) {
+      setDashboardSection(initialSection);
+      setActiveTab('dashboard');
+    }
+  }, [initialSection, sectionRequestSeq]);
 
   // Sync incoming search or category when navigated from the Home page Hero search bar
   useEffect(() => {
@@ -266,6 +279,7 @@ export function CustomerPortal({
             user={user}
             token={token}
             nowTick={nowTick}
+            liveBookingEvent={liveBookingEvent}
             onClose={() => setSelectedBusiness(null)}
             onRequireCustomerAuth={() => {
               setSelectedBusiness(null);
@@ -658,6 +672,7 @@ export function CustomerPortal({
           user={user}
           token={token}
           nowTick={nowTick}
+          liveBookingEvent={liveBookingEvent}
           onClose={() => setSelectedBusiness(null)}
           onRequireCustomerAuth={() => {
             setSelectedBusiness(null);

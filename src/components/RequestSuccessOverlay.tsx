@@ -150,7 +150,7 @@ export function RequestSuccessOverlay({
               id="request-success-title"
               className="text-xl sm:text-2xl font-bold tracking-tight text-slate-900"
             >
-              Your request has been sent!
+              Your request has been sent successfully!
             </h2>
             <p className="text-xs sm:text-sm text-slate-600">
               We&apos;ve notified the shop owner. You&apos;ll receive an update once they accept.

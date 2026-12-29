@@ -1,36 +1,45 @@
 import { useEffect, useMemo, useState, type FormEvent } from 'react';
 import {
   CalendarCheck2,
+  Camera,
+  CheckCircle2,
   ClipboardList,
   Clock,
   History,
   LayoutDashboard,
   LogOut,
+  Mail,
   MapPin,
   MessageCircle,
+  Pencil,
   Phone,
+  Save,
   Search,
   Star,
   Store,
+  Trash2,
   UserCircle2,
   Users,
+  X,
 } from 'lucide-react';
 import { apiRequest } from '../utils/api';
-import { getOwnerInitials } from '../data/mediaCatalog';
 import { formatRequestId } from '../utils/bookingStorage';
 import { getShopById, idsMatch } from '../utils/shopStorage';
 import { formatIstReceiptTimestamp, getCurrentIstTime } from '../utils/timeIst';
-import type {
-  AuthUser,
-  Booking,
-  BookingStatus,
-  Business,
-  Review,
-  ShopId,
+import {
+  DEFAULT_CUSTOMER_AVATAR_URL,
+  resolveUserAvatar,
+  type AuthUser,
+  type Booking,
+  type BookingStatus,
+  type Business,
+  type Review,
+  type ShopId,
 } from '../types/marketplace';
 import { CancelBookingModal } from './CancelBookingModal';
 import { CustomerReviewModal } from './CustomerReviewModal';
 import { OwnerAvatar } from './OwnerAvatar';
+import { UserAvatar } from './UserAvatar';
 
 export type CustomerDashboardSection =
   | 'overview'
@@ -121,7 +130,7 @@ const NAV_ITEMS: Array<{
   { id: 'requests', label: 'Sent Requests', shortLabel: 'Requests', icon: ClipboardList },
   { id: 'history', label: 'Services Taken', shortLabel: 'History', icon: History },
   { id: 'providers', label: 'My Providers', shortLabel: 'Providers', icon: Users },
-  { id: 'profile', label: 'Profile & Settings', shortLabel: 'Profile', icon: UserCircle2 },
+  { id: 'profile', label: 'My Profile', shortLabel: 'Profile', icon: UserCircle2 },
 ];
 
 /**
@@ -155,39 +164,64 @@ export function CustomerDashboard({
   const [cancelError, setCancelError] = useState<string | null>(null);
 
   const [bookingToReview, setBookingToReview] = useState<Booking | null>(null);
-  const [customerAvatarFailed, setCustomerAvatarFailed] = useState(false);
 
-  // Profile form state
+  // Profile View / Edit state
+  const [isEditingProfile, setIsEditingProfile] = useState(false);
   const [profileName, setProfileName] = useState(user.name);
   const [profilePhone, setProfilePhone] = useState(user.phone || '');
   const [profileEmail, setProfileEmail] = useState(user.email);
   const [profileAddress, setProfileAddress] = useState(user.address || '');
+  const [profileCity, setProfileCity] = useState(user.city || '');
+  const [profileBio, setProfileBio] = useState(user.bio || '');
+  const [profileAvatarFile, setProfileAvatarFile] = useState<File | null>(null);
+  const [removeProfilePhoto, setRemoveProfilePhoto] = useState(false);
+  const [profileAvatarPreview, setProfileAvatarPreview] = useState<string>(resolveUserAvatar(user));
+  const [profileUploadError, setProfileUploadError] = useState<string | null>(null);
   const [savingProfile, setSavingProfile] = useState(false);
   const [profileFeedback, setProfileFeedback] = useState<{
     kind: 'success' | 'error';
     text: string;
   } | null>(null);
 
+  const isCustomCustomerPhoto =
+    Boolean(user.profile_image) &&
+    user.profile_image !== DEFAULT_CUSTOMER_AVATAR_URL &&
+    user.profile_image !== '/src/assets/images/owner_avatar_default_1797527271024.jpg';
+
+  function resetCustomerProfileForm() {
+    setProfileName(user.name);
+    setProfilePhone(user.phone || '');
+    setProfileEmail(user.email);
+    setProfileAddress(user.address || '');
+    setProfileCity(user.city || '');
+    setProfileBio(user.bio || '');
+    if (profileAvatarPreview.startsWith('blob:')) {
+      URL.revokeObjectURL(profileAvatarPreview);
+    }
+    setProfileAvatarFile(null);
+    setRemoveProfilePhoto(false);
+    setProfileAvatarPreview(resolveUserAvatar(user));
+    setProfileUploadError(null);
+  }
+
   useEffect(() => {
     setSection(initialSection);
   }, [initialSection]);
 
   useEffect(() => {
-    setProfileName(user.name);
-    setProfilePhone(user.phone || '');
-    setProfileEmail(user.email);
-    setProfileAddress(user.address || '');
-  }, [user]);
+    if (!isEditingProfile) {
+      resetCustomerProfileForm();
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [user, isEditingProfile]);
 
   useEffect(() => {
-    setCustomerAvatarFailed(false);
-  }, [user.profile_image]);
-
-  const legacyDefaultAvatar = '/src/assets/images/owner_avatar_default_1797527271024.jpg';
-  const showCustomCustomerPhoto =
-    Boolean(user.profile_image) &&
-    user.profile_image !== legacyDefaultAvatar &&
-    !customerAvatarFailed;
+    return () => {
+      if (profileAvatarPreview.startsWith('blob:')) {
+        URL.revokeObjectURL(profileAvatarPreview);
+      }
+    };
+  }, [profileAvatarPreview]);
 
   const istClock = getCurrentIstTime(nowTick).formattedTime;
 
@@ -313,23 +347,88 @@ export function CustomerDashboard({
     }
   }
 
+  function handleCustomerAvatarChange(event: React.ChangeEvent<HTMLInputElement>) {
+    const file = event.target.files?.[0];
+    setProfileUploadError(null);
+    setProfileFeedback(null);
+    if (!file) return;
+
+    const allowed = new Set(['image/jpeg', 'image/jpg', 'image/png', 'image/webp']);
+    if (!allowed.has(file.type)) {
+      setProfileUploadError('Invalid format. Please choose a JPG, JPEG, PNG, or WebP image.');
+      event.target.value = '';
+      return;
+    }
+    if (file.size > 2 * 1024 * 1024) {
+      const sizeMb = (file.size / (1024 * 1024)).toFixed(1);
+      setProfileUploadError(`Image is too large (${sizeMb} MB). Maximum allowed size is 2 MB.`);
+      event.target.value = '';
+      return;
+    }
+
+    if (profileAvatarPreview.startsWith('blob:')) {
+      URL.revokeObjectURL(profileAvatarPreview);
+    }
+    setProfileAvatarFile(file);
+    setRemoveProfilePhoto(false);
+    setProfileAvatarPreview(URL.createObjectURL(file));
+  }
+
+  function handleCustomerRemovePhoto() {
+    if (profileAvatarPreview.startsWith('blob:')) {
+      URL.revokeObjectURL(profileAvatarPreview);
+    }
+    setProfileAvatarFile(null);
+    setRemoveProfilePhoto(true);
+    setProfileUploadError(null);
+    setProfileAvatarPreview(DEFAULT_CUSTOMER_AVATAR_URL);
+  }
+
   async function handleSaveProfile(event: FormEvent) {
     event.preventDefault();
+    if (!profileName.trim()) {
+      setProfileFeedback({ kind: 'error', text: 'Full name is required.' });
+      return;
+    }
+    if (
+      !profileEmail.trim() ||
+      !/^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(profileEmail.trim().toLowerCase())
+    ) {
+      setProfileFeedback({ kind: 'error', text: 'Please enter a valid email address.' });
+      return;
+    }
+
     setSavingProfile(true);
     setProfileFeedback(null);
+    setProfileUploadError(null);
     try {
-      const res = await apiRequest<{ user: AuthUser }>('/api/auth/profile', {
+      const formData = new FormData();
+      formData.append('name', profileName.trim());
+      formData.append('email', profileEmail.trim().toLowerCase());
+      formData.append('phone', profilePhone.trim());
+      formData.append('address', profileAddress.trim());
+      formData.append('city', profileCity.trim());
+      formData.append('bio', profileBio.trim());
+      if (profileAvatarFile) {
+        formData.append('profile_image', profileAvatarFile);
+      } else if (removeProfilePhoto) {
+        formData.append('remove_photo', 'true');
+      }
+
+      const res = await apiRequest<{ user: AuthUser; message?: string }>('/api/auth/profile', {
         method: 'PUT',
         token,
-        body: {
-          name: profileName.trim(),
-          email: profileEmail.trim(),
-          phone: profilePhone.trim(),
-          address: profileAddress.trim(),
-        },
+        body: formData,
       });
+      setProfileAvatarFile(null);
+      setRemoveProfilePhoto(false);
+      setProfileAvatarPreview(resolveUserAvatar(res.user));
+      setIsEditingProfile(false);
       onProfileUpdated(res.user);
-      setProfileFeedback({ kind: 'success', text: 'Your profile details have been saved.' });
+      setProfileFeedback({
+        kind: 'success',
+        text: res.message || 'Profile updated successfully.',
+      });
     } catch (err) {
       setProfileFeedback({
         kind: 'error',
@@ -354,22 +453,10 @@ export function CustomerDashboard({
       <header className="bg-white border border-slate-200 rounded-2xl shadow-sm p-5 sm:p-7 mb-6">
         <div className="flex flex-col md:flex-row md:items-center justify-between gap-5">
           <div className="flex items-center gap-4 sm:gap-5 min-w-0">
-            {showCustomCustomerPhoto ? (
-              <img
-                src={user.profile_image}
-                alt={user.name}
-                onError={() => setCustomerAvatarFailed(true)}
-                className="w-16 h-16 sm:w-20 sm:h-20 rounded-full object-cover object-top border-2 border-slate-200 shadow-sm shrink-0 bg-slate-100"
-              />
-            ) : (
-              <div
-                role="img"
-                aria-label={user.name}
-                className="w-16 h-16 sm:w-20 sm:h-20 rounded-full border-2 border-blue-200 bg-blue-100 text-blue-800 shadow-sm shrink-0 flex items-center justify-center text-xl sm:text-2xl font-bold tracking-tight select-none"
-              >
-                {getOwnerInitials(user.name)}
-              </div>
-            )}
+            <UserAvatar
+              user={user}
+              sizeClass="w-16 h-16 sm:w-20 sm:h-20 border-2 border-slate-200 shadow-sm"
+            />
 
             <div className="space-y-1 min-w-0">
               <h1 className="text-2xl sm:text-3xl lg:text-4xl font-bold tracking-tight text-slate-900 leading-tight break-words">
@@ -578,7 +665,7 @@ export function CustomerDashboard({
           {section === 'requests' && (
             <section className="space-y-4">
               <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-                <h2 className="text-lg font-bold text-slate-900">Sent Requests</h2>
+                <h2 className="text-lg font-bold text-slate-900">My Service Requests</h2>
                 <div className="flex flex-wrap items-center gap-1.5">
                   {filterOptions.map((opt) => (
                     <button
@@ -672,6 +759,45 @@ export function CustomerDashboard({
                       </div>
 
                       <p className="text-sm text-slate-700 leading-relaxed">{bk.message}</p>
+
+                      {/* Owner Response / Status Update */}
+                      <div
+                        className={`text-xs rounded-lg px-3.5 py-2 border ${
+                          bk.status === 'Completed'
+                            ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
+                            : bk.status === 'Accepted'
+                              ? 'bg-blue-50 border-blue-200 text-blue-800'
+                              : bk.status === 'Rejected'
+                                ? 'bg-red-50 border-red-200 text-red-800'
+                                : 'bg-slate-50 border-slate-200 text-slate-600'
+                        }`}
+                      >
+                        <span className="font-semibold">
+                          {bk.status === 'Accepted'
+                            ? `Your request has been accepted by ${bk.business_name}.`
+                            : bk.status === 'Rejected'
+                              ? `Your request has been rejected by ${bk.business_name}.`
+                              : bk.status === 'Completed'
+                                ? `Your service request from ${bk.business_name} has been completed.`
+                                : bk.status === 'Cancelled'
+                                  ? 'You cancelled this request.'
+                                  : 'Waiting for the shop owner to accept or reject your request.'}
+                        </span>
+                        {(bk.status === 'Accepted' && bk.accepted_at) ||
+                        (bk.status === 'Rejected' && bk.rejected_at) ||
+                        (bk.status === 'Completed' && bk.completed_at) ? (
+                          <span className="ml-1.5 opacity-80 tabular-nums">
+                            ·{' '}
+                            {formatIstReceiptTimestamp(
+                              bk.status === 'Completed'
+                                ? bk.completed_at!
+                                : bk.status === 'Accepted'
+                                  ? bk.accepted_at!
+                                  : bk.rejected_at!
+                            )}
+                          </span>
+                        ) : null}
+                      </div>
 
                       {/* Action Buttons: Cancel (Pending only) | Contact Provider (Accepted only) */}
                       {(bk.status === 'Pending' || bk.status === 'Accepted') && (
@@ -911,111 +1037,294 @@ export function CustomerDashboard({
             </section>
           )}
 
-          {/* 5. PROFILE & SETTINGS */}
+          {/* 5. MY PROFILE */}
           {section === 'profile' && (
-            <section className="bg-white border border-slate-200 rounded-xl shadow-sm p-6 space-y-6">
+            <section className="bg-white border border-slate-200 rounded-xl shadow-sm p-6 sm:p-8 space-y-6">
               <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-100 pb-4">
                 <div>
-                  <h2 className="text-lg font-bold text-slate-900">Profile &amp; Settings</h2>
-                  <p className="text-xs text-slate-600">
-                    Update your contact details used for future service requests.
+                  <h2 className="text-xl font-bold text-slate-900">My Profile</h2>
+                  <p className="text-sm text-slate-600">
+                    View and update your profile picture and personal contact details.
                   </p>
                 </div>
-                <button
-                  type="button"
-                  onClick={onLogout}
-                  className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-red-700 bg-red-50 hover:bg-red-100 border border-red-200 rounded-lg transition-colors"
-                >
-                  <LogOut className="w-3.5 h-3.5" aria-hidden="true" />
-                  <span>Logout</span>
-                </button>
+                <div className="flex flex-wrap items-center gap-2">
+                  {!isEditingProfile && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setProfileFeedback(null);
+                        setIsEditingProfile(true);
+                      }}
+                      className="inline-flex items-center gap-1.5 px-4 py-2 text-sm font-semibold text-white bg-blue-700 hover:bg-blue-800 rounded-lg shadow-sm transition-colors"
+                    >
+                      <Pencil className="w-4 h-4" aria-hidden="true" />
+                      <span>Edit Profile</span>
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={onLogout}
+                    className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs sm:text-sm font-semibold text-red-700 bg-red-50 hover:bg-red-100 border border-red-200 rounded-lg transition-colors"
+                  >
+                    <LogOut className="w-3.5 h-3.5" aria-hidden="true" />
+                    <span>Logout</span>
+                  </button>
+                </div>
               </div>
 
               {profileFeedback && (
                 <div
                   role={profileFeedback.kind === 'error' ? 'alert' : 'status'}
-                  className={`p-3.5 text-sm rounded-lg border ${
+                  className={`flex items-center gap-2.5 p-3.5 text-sm rounded-lg border ${
                     profileFeedback.kind === 'success'
                       ? 'bg-emerald-50 text-emerald-800 border-emerald-200'
                       : 'bg-red-50 text-red-800 border-red-200'
                   }`}
                 >
-                  {profileFeedback.text}
+                  {profileFeedback.kind === 'success' && (
+                    <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" aria-hidden="true" />
+                  )}
+                  <span>{profileFeedback.text}</span>
                 </div>
               )}
 
-              <form onSubmit={handleSaveProfile} className="space-y-4 max-w-2xl">
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+              {!isEditingProfile ? (
+                <div className="space-y-6">
+                  <div className="flex flex-col sm:flex-row sm:items-center gap-5 p-5 bg-slate-50 border border-slate-200 rounded-xl">
+                    <UserAvatar
+                      user={user}
+                      sizeClass="w-24 h-24 border-2 border-white shadow-sm"
+                    />
+                    <div className="space-y-1 min-w-0">
+                      <h3 className="text-xl font-bold text-slate-900 truncate">{user.name}</h3>
+                      <p className="text-sm text-blue-700 font-semibold">Customer Account</p>
+                      <p className="text-xs text-slate-500">
+                        {isCustomCustomerPhoto
+                          ? 'Custom profile photo uploaded'
+                          : 'Using default customer avatar'}
+                      </p>
+                    </div>
+                  </div>
+
+                  <dl className="grid grid-cols-1 md:grid-cols-2 gap-4 text-sm">
+                    <div className="p-4 rounded-xl border border-slate-200 bg-white space-y-1">
+                      <dt className="text-xs font-medium text-slate-500 flex items-center gap-1.5">
+                        <Mail className="w-3.5 h-3.5 text-slate-400" aria-hidden="true" />
+                        Email Address
+                      </dt>
+                      <dd className="font-semibold text-slate-900 break-words">{user.email}</dd>
+                    </div>
+                    <div className="p-4 rounded-xl border border-slate-200 bg-white space-y-1">
+                      <dt className="text-xs font-medium text-slate-500 flex items-center gap-1.5">
+                        <Phone className="w-3.5 h-3.5 text-slate-400" aria-hidden="true" />
+                        Mobile Number
+                      </dt>
+                      <dd className="font-semibold text-slate-900">
+                        {user.phone || 'Not added yet'}
+                      </dd>
+                    </div>
+                    <div className="p-4 rounded-xl border border-slate-200 bg-white space-y-1">
+                      <dt className="text-xs font-medium text-slate-500 flex items-center gap-1.5">
+                        <MapPin className="w-3.5 h-3.5 text-slate-400" aria-hidden="true" />
+                        Address
+                      </dt>
+                      <dd className="font-semibold text-slate-900">
+                        {user.address || 'Not added yet'}
+                      </dd>
+                    </div>
+                    <div className="p-4 rounded-xl border border-slate-200 bg-white space-y-1">
+                      <dt className="text-xs font-medium text-slate-500 flex items-center gap-1.5">
+                        <MapPin className="w-3.5 h-3.5 text-slate-400" aria-hidden="true" />
+                        City
+                      </dt>
+                      <dd className="font-semibold text-slate-900">
+                        {user.city || 'Not added yet'}
+                      </dd>
+                    </div>
+                    <div className="p-4 rounded-xl border border-slate-200 bg-white space-y-1 md:col-span-2">
+                      <dt className="text-xs font-medium text-slate-500">About / Personal Note</dt>
+                      <dd className="text-slate-700 leading-relaxed">
+                        {user.bio || 'No personal note added yet.'}
+                      </dd>
+                    </div>
+                  </dl>
+                </div>
+              ) : (
+                <form onSubmit={handleSaveProfile} className="space-y-6">
+                  {/* Profile Picture Upload / Change / Remove */}
+                  <div className="p-5 bg-slate-50 border border-slate-200 rounded-xl flex flex-col sm:flex-row sm:items-center gap-5">
+                    <UserAvatar
+                      src={profileAvatarPreview}
+                      name={profileName || user.name}
+                      role="customer"
+                      sizeClass="w-24 h-24 border-2 border-white shadow-sm"
+                    />
+                    <div className="space-y-2 flex-1">
+                      <h3 className="text-sm font-semibold text-slate-900">Profile Photo</h3>
+                      <p className="text-xs text-slate-600">
+                        Upload a JPG, JPEG, PNG, or WebP image (max 2 MB). Removing your photo
+                        restores the default customer avatar.
+                      </p>
+                      <div className="flex flex-wrap items-center gap-2.5 pt-0.5">
+                        <label
+                          htmlFor="cust-profile-photo-input"
+                          className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-slate-700 bg-white hover:bg-slate-100 border border-slate-300 rounded-lg cursor-pointer transition-colors"
+                        >
+                          <Camera className="w-3.5 h-3.5" aria-hidden="true" />
+                          <span>
+                            {profileAvatarFile || (isCustomCustomerPhoto && !removeProfilePhoto)
+                              ? 'Change Photo'
+                              : 'Upload Photo'}
+                          </span>
+                        </label>
+                        <input
+                          id="cust-profile-photo-input"
+                          type="file"
+                          accept=".jpg,.jpeg,.png,.webp,image/jpeg,image/png,image/webp"
+                          onChange={handleCustomerAvatarChange}
+                          className="sr-only"
+                        />
+                        {(Boolean(profileAvatarFile) ||
+                          (isCustomCustomerPhoto && !removeProfilePhoto)) && (
+                          <button
+                            type="button"
+                            onClick={handleCustomerRemovePhoto}
+                            className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-red-700 bg-red-50 hover:bg-red-100 border border-red-200 rounded-lg transition-colors"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" aria-hidden="true" />
+                            <span>Remove Photo</span>
+                          </button>
+                        )}
+                        {profileAvatarFile && (
+                          <span className="text-xs text-emerald-700 font-medium">
+                            Selected: {profileAvatarFile.name} (
+                            {(profileAvatarFile.size / 1024).toFixed(0)} KB)
+                          </span>
+                        )}
+                      </div>
+                      {profileUploadError && (
+                        <p role="alert" className="text-xs font-medium text-red-700">
+                          {profileUploadError}
+                        </p>
+                      )}
+                    </div>
+                  </div>
+
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                    <div className="space-y-1.5">
+                      <label htmlFor="prof-name" className="block text-sm font-medium text-slate-700">
+                        Full Name
+                      </label>
+                      <input
+                        id="prof-name"
+                        type="text"
+                        required
+                        maxLength={100}
+                        value={profileName}
+                        onChange={(e) => setProfileName(e.target.value)}
+                        className="w-full px-3.5 py-2.5 text-sm bg-white border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-600"
+                      />
+                    </div>
+
+                    <div className="space-y-1.5">
+                      <label htmlFor="prof-email" className="block text-sm font-medium text-slate-700">
+                        Email Address
+                      </label>
+                      <input
+                        id="prof-email"
+                        type="email"
+                        required
+                        value={profileEmail}
+                        onChange={(e) => setProfileEmail(e.target.value)}
+                        className="w-full px-3.5 py-2.5 text-sm bg-white border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-600"
+                      />
+                    </div>
+
+                    <div className="space-y-1.5">
+                      <label htmlFor="prof-phone" className="block text-sm font-medium text-slate-700">
+                        Mobile Number
+                      </label>
+                      <input
+                        id="prof-phone"
+                        type="tel"
+                        maxLength={30}
+                        value={profilePhone}
+                        onChange={(e) => setProfilePhone(e.target.value)}
+                        placeholder="+91 98XXX XXXXX"
+                        className="w-full px-3.5 py-2.5 text-sm bg-white border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-600"
+                      />
+                    </div>
+
+                    <div className="space-y-1.5">
+                      <label htmlFor="prof-city" className="block text-sm font-medium text-slate-700">
+                        City
+                      </label>
+                      <input
+                        id="prof-city"
+                        type="text"
+                        maxLength={100}
+                        value={profileCity}
+                        onChange={(e) => setProfileCity(e.target.value)}
+                        placeholder="e.g. Bengaluru"
+                        className="w-full px-3.5 py-2.5 text-sm bg-white border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-600"
+                      />
+                    </div>
+                  </div>
+
                   <div className="space-y-1.5">
-                    <label htmlFor="prof-name" className="block text-sm font-medium text-slate-700">
-                      Full Name
+                    <label htmlFor="prof-address" className="block text-sm font-medium text-slate-700">
+                      Address
                     </label>
-                    <input
-                      id="prof-name"
-                      type="text"
-                      required
-                      maxLength={100}
-                      value={profileName}
-                      onChange={(e) => setProfileName(e.target.value)}
+                    <textarea
+                      id="prof-address"
+                      rows={2}
+                      maxLength={250}
+                      value={profileAddress}
+                      onChange={(e) => setProfileAddress(e.target.value)}
+                      placeholder="House/Flat No., Street, Locality"
                       className="w-full px-3.5 py-2.5 text-sm bg-white border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-600"
                     />
                   </div>
 
                   <div className="space-y-1.5">
-                    <label htmlFor="prof-phone" className="block text-sm font-medium text-slate-700">
-                      Phone Number
+                    <label htmlFor="prof-bio" className="block text-sm font-medium text-slate-700">
+                      About / Personal Note <span className="font-normal text-slate-400">(Optional)</span>
                     </label>
-                    <input
-                      id="prof-phone"
-                      type="tel"
-                      maxLength={30}
-                      value={profilePhone}
-                      onChange={(e) => setProfilePhone(e.target.value)}
-                      placeholder="+91 98XXX XXXXX"
+                    <textarea
+                      id="prof-bio"
+                      rows={2}
+                      maxLength={400}
+                      value={profileBio}
+                      onChange={(e) => setProfileBio(e.target.value)}
+                      placeholder="Preferred visit timings or landmarks for service providers..."
                       className="w-full px-3.5 py-2.5 text-sm bg-white border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-600"
                     />
                   </div>
-                </div>
 
-                <div className="space-y-1.5">
-                  <label htmlFor="prof-email" className="block text-sm font-medium text-slate-700">
-                    Email Address
-                  </label>
-                  <input
-                    id="prof-email"
-                    type="email"
-                    required
-                    value={profileEmail}
-                    onChange={(e) => setProfileEmail(e.target.value)}
-                    className="w-full px-3.5 py-2.5 text-sm bg-white border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-600"
-                  />
-                </div>
-
-                <div className="space-y-1.5">
-                  <label htmlFor="prof-address" className="block text-sm font-medium text-slate-700">
-                    Default Address / Location
-                  </label>
-                  <textarea
-                    id="prof-address"
-                    rows={2}
-                    maxLength={250}
-                    value={profileAddress}
-                    onChange={(e) => setProfileAddress(e.target.value)}
-                    placeholder="House/Flat No., Street, Locality, City"
-                    className="w-full px-3.5 py-2.5 text-sm bg-white border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-600"
-                  />
-                </div>
-
-                <div className="pt-2">
-                  <button
-                    type="submit"
-                    disabled={savingProfile}
-                    className="px-5 py-2.5 text-sm font-semibold text-white bg-blue-700 hover:bg-blue-800 disabled:opacity-60 rounded-lg transition-colors"
-                  >
-                    {savingProfile ? 'Saving Changes...' : 'Save Profile Changes'}
-                  </button>
-                </div>
-              </form>
+                  <div className="pt-3 flex flex-wrap items-center justify-end gap-3 border-t border-slate-100">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        resetCustomerProfileForm();
+                        setIsEditingProfile(false);
+                        setProfileFeedback(null);
+                      }}
+                      className="inline-flex items-center gap-1.5 px-4 py-2.5 text-sm font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-lg transition-colors"
+                    >
+                      <X className="w-4 h-4" aria-hidden="true" />
+                      <span>Cancel</span>
+                    </button>
+                    <button
+                      type="submit"
+                      disabled={savingProfile}
+                      className="inline-flex items-center gap-2 px-5 py-2.5 text-sm font-semibold text-white bg-blue-700 hover:bg-blue-800 disabled:opacity-60 rounded-lg shadow-sm transition-colors"
+                    >
+                      <Save className="w-4 h-4" aria-hidden="true" />
+                      <span>{savingProfile ? 'Saving Changes...' : 'Save Changes'}</span>
+                    </button>
+                  </div>
+                </form>
+              )}
             </section>
           )}
         </div>

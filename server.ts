@@ -7,15 +7,15 @@ import multer from 'multer';
 import { createServer as createViteServer } from 'vite';
 import { getDb } from './server/db.ts';
 import {
+  authenticateUser,
   clearSessionCookie,
-  createAuthToken,
-  hashPassword,
+  getDefaultAvatarUrl,
+  normalizeEmail,
+  registerUserRecord,
   requireAuth,
   requireRole,
   revokeAuthToken,
   setSessionCookie,
-  validatePasswordStrength,
-  verifyPassword,
   type AuthenticatedRequest,
 } from './server/auth.ts';
 import { sendBookingCreatedEmail, sendBookingStatusEmail } from './server/email.ts';
@@ -25,10 +25,7 @@ import {
   registerRealtimeClient,
 } from './server/realtime.ts';
 import { isBusinessOpenInIst, parseWeeklyHours } from './src/utils/timeIst.ts';
-import {
-  pickFallbackOwnerAvatar,
-  pickFallbackShopImage,
-} from './src/data/mediaCatalog.ts';
+import { pickFallbackShopImage } from './src/data/mediaCatalog.ts';
 import {
   type AuthUser,
   type BookingStatus,
@@ -79,8 +76,8 @@ const storage = multer.diskStorage({
 const upload = multer({
   storage,
   limits: {
-    fileSize: 5 * 1024 * 1024, // 5 MB max per image
-    files: 2,
+    fileSize: 2 * 1024 * 1024, // 2 MB max per image
+    files: 1,
   },
   fileFilter: (_req, file, cb) => {
     if (!ALLOWED_MIME_TO_EXT[file.mimetype]) {
@@ -90,6 +87,18 @@ const upload = multer({
     cb(null, true);
   },
 });
+
+// Short-lived in-memory idempotency cache preventing duplicate shop rows on double-clicks/retries
+const recentShopCreations = new Map<string, { business: Record<string, unknown>; expiresAt: number }>();
+
+function pruneRecentShopCreations(now = Date.now()): void {
+  if (recentShopCreations.size < 200) return;
+  for (const [key, entry] of recentShopCreations.entries()) {
+    if (entry.expiresAt <= now) {
+      recentShopCreations.delete(key);
+    }
+  }
+}
 
 /**
  * Middleware wrapper allowing both multipart/form-data (with Multer files)
@@ -102,15 +111,20 @@ function handleBusinessImageUpload(req: Request, res: Response, next: NextFuncti
     return;
   }
 
-  const uploader = upload.fields([
-    { name: 'shop_image', maxCount: 1 },
-    { name: 'owner_profile_image', maxCount: 1 },
-  ]);
+  const uploader = upload.fields([{ name: 'shop_image', maxCount: 1 }]);
 
   uploader(req, res, (err: unknown) => {
     if (err) {
-      const message =
-        err instanceof Error ? err.message : 'Invalid file upload. Please check image format and size.';
+      const isSizeError =
+        typeof err === 'object' &&
+        err !== null &&
+        'code' in err &&
+        (err as { code?: string }).code === 'LIMIT_FILE_SIZE';
+      const message = isSizeError
+        ? 'Shop photo must be 2 MB or smaller.'
+        : err instanceof Error
+          ? err.message
+          : 'Invalid file upload. Please check image format and size.';
       res.status(400).json({ error: message });
       return;
     }
@@ -205,7 +219,7 @@ async function startServer() {
 
   /**
    * POST /api/auth/register
-   * Registers a new customer or business owner account and returns a Bearer token.
+   * Registers a new customer or business owner account via the single shared auth service.
    */
   app.post('/api/auth/register', handleOwnerProfileUpload, (req, res) => {
     const { name, email, password, role } = req.body ?? {};
@@ -221,148 +235,55 @@ async function startServer() {
       }
     };
 
-    if (!isNonEmptyString(name, 100)) {
-      cleanupUploadedFile();
-      res.status(400).json({ error: 'Full name is required (max 100 characters).' });
-      return;
-    }
-    if (typeof email !== 'string' || !EMAIL_REGEX.test(email.trim().toLowerCase())) {
-      cleanupUploadedFile();
-      res.status(400).json({ error: 'Please enter a valid email address (e.g. name@example.com).' });
-      return;
-    }
-    const passwordError = validatePasswordStrength(password);
-    if (passwordError) {
-      cleanupUploadedFile();
-      res.status(400).json({ error: passwordError });
-      return;
-    }
     const validRole: UserRole | null = role === 'customer' || role === 'owner' ? role : null;
-    if (!validRole) {
-      cleanupUploadedFile();
-      res.status(400).json({ error: 'Role must be either "customer" or "owner".' });
-      return;
-    }
+    const profileImage = uploadedFile
+      ? `/uploads/${uploadedFile.filename}`
+      : validRole
+        ? getDefaultAvatarUrl(validRole)
+        : '';
 
-    const normalizedEmail = email.trim().toLowerCase();
-    const existing = db
-      .prepare('SELECT id FROM users WHERE LOWER(email) = ?')
-      .get(normalizedEmail) as { id: number } | undefined;
-
-    if (existing) {
+    const result = registerUserRecord({ name, email, password, role, profileImage });
+    if (!result.ok) {
       cleanupUploadedFile();
-      res.status(409).json({
-        code: 'EMAIL_EXISTS',
-        error: 'An account with this email already exists. Please sign in instead.',
+      res.status(result.status).json({
+        code: result.code,
+        error: result.error,
+        ...(result.debug ? { debug: result.debug } : {}),
       });
       return;
     }
 
-    const passwordHash = hashPassword(password);
-    const createdAt = new Date().toISOString();
-    const profileImage = uploadedFile
-      ? `/uploads/${uploadedFile.filename}`
-      : validRole === 'owner'
-        ? DEFAULT_OWNER_AVATAR
-        : '';
-
-    const result = db
-      .prepare(
-        'INSERT INTO users (name, email, password_hash, role, phone, address, profile_image, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)'
-      )
-      .run(
-        name.trim(),
-        normalizedEmail,
-        passwordHash,
-        validRole,
-        '',
-        '',
-        profileImage,
-        createdAt
-      );
-
-    const user: AuthUser = {
-      id: Number(result.lastInsertRowid),
-      name: name.trim(),
-      email: normalizedEmail,
-      role: validRole,
-      phone: '',
-      address: '',
-      profile_image: profileImage,
-    };
-
-    const token = createAuthToken(user);
-    setSessionCookie(res, token, req);
-    res.status(201).json({ token, user });
+    setSessionCookie(res, result.token, req);
+    res.status(201).json({
+      token: result.token,
+      user: result.user,
+      ...(result.debug ? { debug: result.debug } : {}),
+    });
   });
 
   /**
    * POST /api/auth/login
-   * Authenticates an existing user, normalizes email, verifies scrypt hash,
-   * returns distinct error codes for EMAIL_NOT_FOUND vs WRONG_PASSWORD,
-   * and persists a hashed session in SQLite + HttpOnly cookie.
+   * Authenticates an existing user via the single shared auth service.
    */
   app.post('/api/auth/login', (req, res) => {
     const { email, password } = req.body ?? {};
-    if (typeof email !== 'string' || typeof password !== 'string' || !email.trim() || !password) {
-      res.status(400).json({ error: 'Please enter both your email address and password.' });
-      return;
-    }
+    const result = authenticateUser({ email, password });
 
-    const normalizedEmail = email.trim().toLowerCase();
-    if (!EMAIL_REGEX.test(normalizedEmail)) {
-      res.status(400).json({
-        code: 'INVALID_EMAIL',
-        error: 'Please enter a valid email address.',
+    if (!result.ok) {
+      res.status(result.status).json({
+        code: result.code,
+        error: result.error,
+        ...(result.debug ? { debug: result.debug } : {}),
       });
       return;
     }
 
-    const row = db
-      .prepare(
-        'SELECT id, name, email, password_hash, role, phone, address, profile_image FROM users WHERE LOWER(TRIM(email)) = ?'
-      )
-      .get(normalizedEmail) as
-      | {
-          id: number;
-          name: string;
-          email: string;
-          password_hash: string;
-          role: UserRole;
-          phone: string | null;
-          address: string | null;
-          profile_image: string;
-        }
-      | undefined;
-
-    if (!row) {
-      res.status(401).json({
-        code: 'EMAIL_NOT_FOUND',
-        error: 'No account found with this email address. Please check the spelling or create an account.',
-      });
-      return;
-    }
-
-    if (!verifyPassword(password, row.password_hash)) {
-      res.status(401).json({
-        code: 'WRONG_PASSWORD',
-        error: 'Incorrect password for this account. Please try again.',
-      });
-      return;
-    }
-
-    const user: AuthUser = {
-      id: row.id,
-      name: row.name,
-      email: row.email,
-      role: row.role,
-      phone: row.phone || '',
-      address: row.address || '',
-      profile_image: row.profile_image,
-    };
-    const token = createAuthToken(user);
-    setSessionCookie(res, token, req);
-    res.json({ token, user });
+    setSessionCookie(res, result.token, req);
+    res.json({
+      token: result.token,
+      user: result.user,
+      ...(result.debug ? { debug: result.debug } : {}),
+    });
   });
 
   /**
@@ -387,42 +308,107 @@ async function startServer() {
 
   /**
    * PUT /api/auth/profile
-   * Updates the authenticated user's name, email, phone number, and default address.
+   * Updates the authenticated user's own name, email, phone, address, city, bio,
+   * and optional profile photo (max 2MB JPG/PNG/WebP) or restores default avatar.
    */
-  app.put('/api/auth/profile', requireAuth, (req: AuthenticatedRequest, res) => {
-    const { name, email, phone, address } = req.body ?? {};
+  app.put('/api/auth/profile', requireAuth, handleOwnerProfileUpload, (req: AuthenticatedRequest, res) => {
+    const { name, email, phone, address, city, bio, remove_photo } = req.body ?? {};
+    const uploadedFile = req.file as Express.Multer.File | undefined;
+
+    const cleanupUploadedFile = () => {
+      if (uploadedFile && uploadedFile.path && fs.existsSync(uploadedFile.path)) {
+        try {
+          fs.unlinkSync(uploadedFile.path);
+        } catch {
+          // ignore cleanup failure
+        }
+      }
+    };
+
     if (!isNonEmptyString(name, 100)) {
+      cleanupUploadedFile();
       res.status(400).json({ error: 'Full name is required (max 100 characters).' });
       return;
     }
     if (typeof email !== 'string' || !EMAIL_REGEX.test(email.trim().toLowerCase())) {
+      cleanupUploadedFile();
       res.status(400).json({ error: 'Please enter a valid email address.' });
       return;
     }
     const cleanPhone = typeof phone === 'string' ? phone.trim() : '';
     if (cleanPhone.length > 30) {
-      res.status(400).json({ error: 'Phone number must be 30 characters or fewer.' });
+      cleanupUploadedFile();
+      res.status(400).json({ error: 'Mobile number must be 30 characters or fewer.' });
       return;
     }
     const cleanAddress = typeof address === 'string' ? address.trim() : '';
     if (cleanAddress.length > 250) {
+      cleanupUploadedFile();
       res.status(400).json({ error: 'Address must be 250 characters or fewer.' });
       return;
     }
+    const cleanCity = typeof city === 'string' ? city.trim() : '';
+    if (cleanCity.length > 100) {
+      cleanupUploadedFile();
+      res.status(400).json({ error: 'City must be 100 characters or fewer.' });
+      return;
+    }
+    const cleanBio = typeof bio === 'string' ? bio.trim() : '';
+    if (cleanBio.length > 400) {
+      cleanupUploadedFile();
+      res.status(400).json({ error: 'Personal note must be 400 characters or fewer.' });
+      return;
+    }
 
-    const normalizedEmail = email.trim().toLowerCase();
+    const normalizedEmail = normalizeEmail(email);
     const conflict = db
-      .prepare('SELECT id FROM users WHERE LOWER(email) = ? AND id != ?')
+      .prepare('SELECT id FROM users WHERE LOWER(TRIM(email)) = ? AND id != ?')
       .get(normalizedEmail, req.user!.id) as { id: number } | undefined;
 
     if (conflict) {
+      cleanupUploadedFile();
       res.status(409).json({ error: 'That email address is already used by another account.' });
       return;
     }
 
+    const shouldRemovePhoto = remove_photo === 'true' || remove_photo === true;
+    const nextAvatar = uploadedFile
+      ? `/uploads/${uploadedFile.filename}`
+      : shouldRemovePhoto
+        ? getDefaultAvatarUrl(req.user!.role)
+        : req.user!.profile_image || getDefaultAvatarUrl(req.user!.role);
+
     db.prepare(
-      'UPDATE users SET name = ?, email = ?, phone = ?, address = ? WHERE id = ?'
-    ).run(name.trim(), normalizedEmail, cleanPhone, cleanAddress, req.user!.id);
+      'UPDATE users SET name = ?, email = ?, phone = ?, address = ?, city = ?, bio = ?, profile_image = ? WHERE id = ?'
+    ).run(
+      name.trim(),
+      normalizedEmail,
+      cleanPhone,
+      cleanAddress,
+      cleanCity,
+      cleanBio,
+      nextAvatar,
+      req.user!.id
+    );
+
+    if (req.user!.role === 'owner') {
+      db.prepare(
+        'UPDATE businesses SET owner_display_name = ?, owner_profile_image = ? WHERE owner_id = ?'
+      ).run(name.trim(), nextAvatar, req.user!.id);
+
+      const ownerShops = db
+        .prepare(`${BUSINESS_WITH_RATINGS_SELECT} WHERE b.owner_id = ? GROUP BY b.id`)
+        .all(req.user!.id) as Array<Record<string, unknown>>;
+      for (const rawShop of ownerShops) {
+        broadcastRealtimeEvent({
+          type: 'business_updated',
+          business: {
+            ...rawShop,
+            weekly_hours: parseWeeklyHours(rawShop.weekly_hours),
+          },
+        });
+      }
+    }
 
     const updatedUser: AuthUser = {
       ...req.user!,
@@ -430,9 +416,13 @@ async function startServer() {
       email: normalizedEmail,
       phone: cleanPhone,
       address: cleanAddress,
+      city: cleanCity,
+      bio: cleanBio,
+      profile_image: nextAvatar,
+      avatar: nextAvatar,
     };
 
-    res.json({ user: updatedUser });
+    res.json({ user: updatedUser, message: 'Profile updated successfully.' });
   });
 
   /**
@@ -480,22 +470,58 @@ async function startServer() {
       const {
         owner_name,
         business_name,
+        email,
         category,
         phone,
         area,
+        city,
         description,
         open_time,
         close_time,
         business_id,
+        remove_photo,
       } = req.body ?? {};
+      const uploadedFile = req.file as Express.Multer.File | undefined;
+
+      const cleanupUploadedFile = () => {
+        if (uploadedFile && uploadedFile.path && fs.existsSync(uploadedFile.path)) {
+          try {
+            fs.unlinkSync(uploadedFile.path);
+          } catch {
+            // ignore cleanup failure
+          }
+        }
+      };
 
       if (!isNonEmptyString(owner_name, 100)) {
+        cleanupUploadedFile();
         res.status(400).json({ error: 'Owner full name is required (max 100 characters).' });
         return;
       }
 
+      const normalizedEmail =
+        typeof email === 'string' && email.trim()
+          ? normalizeEmail(email)
+          : req.user!.email;
+      if (!EMAIL_REGEX.test(normalizedEmail)) {
+        cleanupUploadedFile();
+        res.status(400).json({ error: 'Please enter a valid email address.' });
+        return;
+      }
+      if (normalizedEmail !== req.user!.email) {
+        const conflict = db
+          .prepare('SELECT id FROM users WHERE LOWER(TRIM(email)) = ? AND id != ?')
+          .get(normalizedEmail, req.user!.id) as { id: number } | undefined;
+        if (conflict) {
+          cleanupUploadedFile();
+          res.status(409).json({ error: 'That email address is already used by another account.' });
+          return;
+        }
+      }
+
       const cleanPhone = typeof phone === 'string' ? phone.trim() : '';
       const cleanArea = typeof area === 'string' ? area.trim() : '';
+      const cleanCity = typeof city === 'string' ? city.trim() : '';
       const cleanBusinessName = typeof business_name === 'string' ? business_name.trim() : '';
       const cleanCategory = typeof category === 'string' ? category.trim() : '';
       const cleanDescription = typeof description === 'string' ? description.trim() : '';
@@ -509,31 +535,51 @@ async function startServer() {
           : '20:00';
 
       if (cleanPhone.length > 30) {
+        cleanupUploadedFile();
         res.status(400).json({ error: 'Phone number must be 30 characters or fewer.' });
         return;
       }
       if (cleanArea.length > 200) {
+        cleanupUploadedFile();
         res.status(400).json({ error: 'Address / service area must be 200 characters or fewer.' });
         return;
       }
+      if (cleanCity.length > 100) {
+        cleanupUploadedFile();
+        res.status(400).json({ error: 'City must be 100 characters or fewer.' });
+        return;
+      }
       if (cleanBusinessName.length > 120) {
+        cleanupUploadedFile();
         res.status(400).json({ error: 'Business name must be 120 characters or fewer.' });
         return;
       }
       if (cleanDescription.length > 600) {
+        cleanupUploadedFile();
         res.status(400).json({ error: 'Short bio / description must be 600 characters or fewer.' });
         return;
       }
 
-      const uploadedFile = req.file as Express.Multer.File | undefined;
+      const shouldRemovePhoto = remove_photo === 'true' || remove_photo === true;
       const nextAvatar = uploadedFile
         ? `/uploads/${uploadedFile.filename}`
-        : req.user!.profile_image || DEFAULT_OWNER_AVATAR;
+        : shouldRemovePhoto
+          ? getDefaultAvatarUrl('owner')
+          : req.user!.profile_image || getDefaultAvatarUrl('owner');
 
-      // Update owner user record (email is intentionally read-only)
+      // Update authenticated owner's own user record only
       db.prepare(
-        'UPDATE users SET name = ?, phone = ?, address = ?, profile_image = ? WHERE id = ?'
-      ).run(owner_name.trim(), cleanPhone, cleanArea, nextAvatar, req.user!.id);
+        'UPDATE users SET name = ?, email = ?, phone = ?, address = ?, city = ?, bio = ?, profile_image = ? WHERE id = ?'
+      ).run(
+        owner_name.trim(),
+        normalizedEmail,
+        cleanPhone,
+        cleanArea,
+        cleanCity,
+        cleanDescription,
+        nextAvatar,
+        req.user!.id
+      );
 
       let updatedBusiness: Record<string, unknown> | null = null;
       const parsedBizId = business_id ? Number.parseInt(String(business_id), 10) : NaN;
@@ -572,6 +618,10 @@ async function startServer() {
           req.user!.id
         );
 
+        db.prepare(
+          'UPDATE businesses SET owner_display_name = ?, owner_profile_image = ? WHERE owner_id = ? AND id != ?'
+        ).run(owner_name.trim(), nextAvatar, req.user!.id, targetBiz.id);
+
         const rawUpdated = db
           .prepare(`${BUSINESS_WITH_RATINGS_SELECT} WHERE b.id = ? GROUP BY b.id`)
           .get(targetBiz.id) as Record<string, unknown> | undefined;
@@ -581,6 +631,19 @@ async function startServer() {
             weekly_hours: parseWeeklyHours(rawUpdated.weekly_hours),
           };
           broadcastRealtimeEvent({ type: 'business_updated', business: updatedBusiness });
+        }
+
+        const siblingShops = db
+          .prepare(`${BUSINESS_WITH_RATINGS_SELECT} WHERE b.owner_id = ? AND b.id != ? GROUP BY b.id`)
+          .all(req.user!.id, targetBiz.id) as Array<Record<string, unknown>>;
+        for (const sibling of siblingShops) {
+          broadcastRealtimeEvent({
+            type: 'business_updated',
+            business: {
+              ...sibling,
+              weekly_hours: parseWeeklyHours(sibling.weekly_hours),
+            },
+          });
         }
       } else if (cleanBusinessName && cleanCategory && cleanPhone && cleanArea && cleanDescription) {
         // Owner has no shop yet — create their public listing immediately with their profile picture
@@ -626,9 +689,13 @@ async function startServer() {
       const updatedUser: AuthUser = {
         ...req.user!,
         name: owner_name.trim(),
+        email: normalizedEmail,
         phone: cleanPhone,
         address: cleanArea,
+        city: cleanCity,
+        bio: cleanDescription,
         profile_image: nextAvatar,
+        avatar: nextAvatar,
       };
 
       res.json({
@@ -828,26 +895,69 @@ async function startServer() {
     requireRole('owner'),
     handleBusinessImageUpload,
     (req: AuthenticatedRequest, res) => {
-      const { name, category, area, phone, description, open_time, close_time } = req.body ?? {};
+      const { name, category, area, phone, description, open_time, close_time, client_request_id } =
+        req.body ?? {};
+      const files = req.files as Record<string, Express.Multer.File[]> | undefined;
+      const uploadedShopFile = files?.shop_image?.[0];
+
+      const cleanupUploadedShopFile = () => {
+        if (uploadedShopFile && uploadedShopFile.path && fs.existsSync(uploadedShopFile.path)) {
+          try {
+            fs.unlinkSync(uploadedShopFile.path);
+          } catch {
+            // ignore cleanup failure
+          }
+        }
+      };
 
       if (!isNonEmptyString(name, 120)) {
+        cleanupUploadedShopFile();
         res.status(400).json({ error: 'Business name is required (max 120 characters).' });
         return;
       }
       if (!isNonEmptyString(category, 60)) {
+        cleanupUploadedShopFile();
         res.status(400).json({ error: 'Category is required.' });
         return;
       }
       if (!isNonEmptyString(area, 120)) {
+        cleanupUploadedShopFile();
         res.status(400).json({ error: 'Location / Area is required.' });
         return;
       }
       if (!isNonEmptyString(phone, 30)) {
+        cleanupUploadedShopFile();
         res.status(400).json({ error: 'Contact phone number is required.' });
         return;
       }
       if (!isNonEmptyString(description, 600)) {
+        cleanupUploadedShopFile();
         res.status(400).json({ error: 'Service description is required (max 600 characters).' });
+        return;
+      }
+
+      const trimmedName = name.trim();
+      const trimmedCategory = category.trim();
+      const trimmedArea = area.trim();
+      const trimmedPhone = phone.trim();
+      const trimmedDescription = description.trim();
+      const nowMs = Date.now();
+      pruneRecentShopCreations(nowMs);
+
+      const cleanReqId =
+        typeof client_request_id === 'string' && client_request_id.trim().length > 0
+          ? client_request_id.trim().slice(0, 80)
+          : '';
+      const idempotencyKey = cleanReqId ? `${req.user!.id}:req:${cleanReqId}` : '';
+      const signatureKey = `${req.user!.id}:sig:${trimmedName.toLowerCase()}::${trimmedArea.toLowerCase()}`;
+
+      // Guard against accidental double-clicks or retries creating duplicate shop records
+      const cachedDuplicate =
+        (idempotencyKey ? recentShopCreations.get(idempotencyKey) : undefined) ||
+        recentShopCreations.get(signatureKey);
+      if (cachedDuplicate && cachedDuplicate.expiresAt > nowMs) {
+        cleanupUploadedShopFile();
+        res.status(200).json({ business: cachedDuplicate.business, deduplicated: true });
         return;
       }
 
@@ -860,34 +970,23 @@ async function startServer() {
           ? close_time.trim()
           : '18:00';
 
-      const files = req.files as Record<string, Express.Multer.File[]> | undefined;
-      const uploadedShopFile = files?.shop_image?.[0];
-      const uploadedOwnerFile = files?.owner_profile_image?.[0];
-
-      const existingMediaRows = db
-        .prepare('SELECT shop_image, owner_profile_image FROM businesses')
-        .all() as Array<{ shop_image: string; owner_profile_image: string }>;
-
-      const shopImagePath = uploadedShopFile
-        ? `/uploads/${uploadedShopFile.filename}`
-        : pickFallbackShopImage(
-            category.trim(),
-            existingMediaRows.map((r) => r.shop_image)
-          );
-      const ownerAvatarPath = uploadedOwnerFile
-        ? `/uploads/${uploadedOwnerFile.filename}`
-        : pickFallbackOwnerAvatar(
-            existingMediaRows.map((r) => r.owner_profile_image),
-            existingMediaRows.length
-          );
-
-      // Sync owner's latest profile image to the users table if a new avatar was uploaded
-      if (uploadedOwnerFile) {
-        db.prepare('UPDATE users SET profile_image = ? WHERE id = ?').run(
-          ownerAvatarPath,
-          req.user!.id
+      // Only query existing category images when no shop photo was uploaded (avoids unnecessary full-table scan)
+      let shopImagePath: string;
+      if (uploadedShopFile) {
+        shopImagePath = `/uploads/${uploadedShopFile.filename}`;
+      } else {
+        const categoryMediaRows = db
+          .prepare('SELECT shop_image FROM businesses WHERE category = ?')
+          .all(trimmedCategory) as Array<{ shop_image: string }>;
+        shopImagePath = pickFallbackShopImage(
+          trimmedCategory,
+          categoryMediaRows.map((r) => r.shop_image)
         );
       }
+
+      // Reuse authenticated owner's profile photo directly (zero extra user DB read, never overwritten here)
+      const ownerAvatarPath =
+        req.user!.profile_image?.trim() || getDefaultAvatarUrl('owner');
 
       const parsedWeeklyHours = parseWeeklyHours(req.body?.weekly_hours);
       const weeklyHoursJson = parsedWeeklyHours ? JSON.stringify(parsedWeeklyHours) : null;
@@ -901,11 +1000,11 @@ async function startServer() {
         )
         .run(
           req.user!.id,
-          name.trim(),
-          category.trim(),
-          area.trim(),
-          phone.trim(),
-          description.trim(),
+          trimmedName,
+          trimmedCategory,
+          trimmedArea,
+          trimmedPhone,
+          trimmedDescription,
           openTime,
           closeTime,
           weeklyHoursJson,
@@ -915,13 +1014,30 @@ async function startServer() {
           createdAt
         );
 
-      const createdRaw = db
-        .prepare(`${BUSINESS_WITH_RATINGS_SELECT} WHERE b.id = ? GROUP BY b.id`)
-        .get(Number(result.lastInsertRowid)) as Record<string, unknown>;
-      const created = {
-        ...createdRaw,
-        weekly_hours: parseWeeklyHours(createdRaw.weekly_hours),
+      // Build response directly without a redundant post-insert JOIN + GROUP BY round-trip
+      const created: Record<string, unknown> = {
+        id: Number(result.lastInsertRowid),
+        owner_id: req.user!.id,
+        name: trimmedName,
+        category: trimmedCategory,
+        area: trimmedArea,
+        phone: trimmedPhone,
+        description: trimmedDescription,
+        open_time: openTime,
+        close_time: closeTime,
+        weekly_hours: parsedWeeklyHours ?? null,
+        shop_image: shopImagePath,
+        owner_profile_image: ownerAvatarPath,
+        owner_display_name: req.user!.name,
+        owner_name: req.user!.name,
+        average_rating: null,
+        review_count: 0,
+        created_at: createdAt,
       };
+
+      const cacheEntry = { business: created, expiresAt: nowMs + 30_000 };
+      if (idempotencyKey) recentShopCreations.set(idempotencyKey, cacheEntry);
+      recentShopCreations.set(signatureKey, cacheEntry);
 
       broadcastRealtimeEvent({ type: 'business_updated', business: created });
       res.status(201).json({ business: created });
@@ -984,21 +1100,15 @@ async function startServer() {
 
       const files = req.files as Record<string, Express.Multer.File[]> | undefined;
       const uploadedShopFile = files?.shop_image?.[0];
-      const uploadedOwnerFile = files?.owner_profile_image?.[0];
 
       const shopImagePath = uploadedShopFile
         ? `/uploads/${uploadedShopFile.filename}`
         : existing.shop_image;
-      const ownerAvatarPath = uploadedOwnerFile
-        ? `/uploads/${uploadedOwnerFile.filename}`
-        : existing.owner_profile_image;
-
-      if (uploadedOwnerFile) {
-        db.prepare('UPDATE users SET profile_image = ? WHERE id = ?').run(
-          ownerAvatarPath,
-          req.user!.id
-        );
-      }
+      // Preserve the owner's existing account profile photo separately from the shop photo
+      const ownerAvatarPath =
+        req.user!.profile_image?.trim() ||
+        existing.owner_profile_image ||
+        getDefaultAvatarUrl('owner');
 
       const hasWeeklyHoursField =
         req.body !== undefined && Object.prototype.hasOwnProperty.call(req.body, 'weekly_hours');
@@ -1149,6 +1259,54 @@ async function startServer() {
   );
 
   /**
+   * GET /api/businesses/:id/bookings
+   * Returns real service requests for a specific business:
+   * - Shop owner sees ALL requests belonging to their business.
+   * - Logged-in customer sees ONLY their own requests for that business.
+   * - Unrelated users receive an empty list with zero PII leaked.
+   */
+  app.get('/api/businesses/:id/bookings', requireAuth, (req: AuthenticatedRequest, res) => {
+    const businessId = Number.parseInt(req.params.id, 10);
+    if (!Number.isInteger(businessId) || businessId <= 0) {
+      res.status(400).json({ error: 'Invalid business ID.' });
+      return;
+    }
+
+    const biz = db
+      .prepare('SELECT id, owner_id FROM businesses WHERE id = ?')
+      .get(businessId) as { id: number; owner_id: number } | undefined;
+
+    if (!biz) {
+      res.status(404).json({ error: 'Business not found.' });
+      return;
+    }
+
+    const isShopOwner = biz.owner_id === req.user!.id;
+    const bookings = db
+      .prepare(
+        `SELECT bk.*,
+                COALESCE(bk.customer_email, cu.email) AS customer_email,
+                b.name AS business_name,
+                b.category AS business_category,
+                b.area AS business_area,
+                b.phone AS business_phone,
+                b.owner_id AS business_owner_id,
+                ow.email AS business_owner_email,
+                COALESCE(NULLIF(b.owner_display_name, ''), ow.name) AS business_owner_name
+         FROM bookings bk
+         JOIN businesses b ON bk.business_id = b.id
+         LEFT JOIN users cu ON bk.customer_id = cu.id
+         LEFT JOIN users ow ON b.owner_id = ow.id
+         WHERE bk.business_id = ?
+           AND (b.owner_id = ? OR bk.customer_id = ?)
+         ORDER BY bk.id DESC`
+      )
+      .all(businessId, req.user!.id, req.user!.id);
+
+    res.json({ bookings, isShopOwner });
+  });
+
+  /**
    * POST /api/businesses/:id/reviews
    * Allows an authenticated customer to post a star rating (1–5) and review comment.
    */
@@ -1180,6 +1338,21 @@ async function startServer() {
       }
       if (!isNonEmptyString(comment, 400)) {
         res.status(400).json({ error: 'Please write a short review comment (max 400 characters).' });
+        return;
+      }
+
+      // Only customers with a Completed service request for this shop may submit a review
+      const completedBooking = db
+        .prepare(
+          "SELECT id FROM bookings WHERE business_id = ? AND customer_id = ? AND status = 'Completed' LIMIT 1"
+        )
+        .get(businessId, req.user!.id) as { id: number } | undefined;
+
+      if (!completedBooking) {
+        res.status(403).json({
+          error:
+            'You can submit a review only after the shop owner marks your service request as Completed.',
+        });
         return;
       }
 
@@ -1229,7 +1402,8 @@ async function startServer() {
     requireAuth,
     requireRole('customer'),
     async (req: AuthenticatedRequest, res) => {
-      const { business_id, customer_name, phone, preferred_date, message } = req.body ?? {};
+      const { business_id, customer_name, phone, preferred_date, message, client_request_id } =
+        req.body ?? {};
 
       const businessId = Number(business_id);
       if (!Number.isInteger(businessId) || businessId <= 0) {
@@ -1263,6 +1437,26 @@ async function startServer() {
         return;
       }
 
+      // Duplicate-request guard: prevent repeated button clicks from inserting duplicate bookings or notifications
+      const trimmedMsg = message.trim();
+      const trimmedName = customer_name.trim();
+      const trimmedPhone = phone.trim();
+      const trimmedDate = preferred_date.trim();
+      const cleanReqId =
+        typeof client_request_id === 'string' && client_request_id.trim().length > 0
+          ? client_request_id.trim().slice(0, 80)
+          : '';
+      const nowMs = Date.now();
+      const idempKey = cleanReqId ? `bk:${req.user!.id}:req:${cleanReqId}` : '';
+      const sigKey = `bk:${req.user!.id}:sig:${businessId}:${trimmedDate.toLowerCase()}::${trimmedMsg.toLowerCase()}`;
+      const cached =
+        (idempKey ? recentShopCreations.get(idempKey) : undefined) ||
+        recentShopCreations.get(sigKey);
+      if (cached && cached.expiresAt > nowMs) {
+        res.status(200).json({ booking: cached.business, deduplicated: true });
+        return;
+      }
+
       const createdAt = new Date().toISOString();
       const result = db
         .prepare(
@@ -1273,11 +1467,11 @@ async function startServer() {
         .run(
           businessId,
           req.user!.id,
-          customer_name.trim(),
+          trimmedName,
           req.user!.email,
-          phone.trim(),
-          preferred_date.trim(),
-          message.trim(),
+          trimmedPhone,
+          trimmedDate,
+          trimmedMsg,
           createdAt,
           createdAt
         );
@@ -1285,8 +1479,8 @@ async function startServer() {
       const newBookingId = Number(result.lastInsertRowid);
 
       // Persist owner notification in SQLite with title & type
-      const ownerTitle = 'New Customer Request';
-      const ownerNotificationMessage = `You have received a new customer request from ${customer_name.trim()} for ${business.name}.`;
+      const ownerTitle = 'New Service Request';
+      const ownerNotificationMessage = `You have received a new service request from ${trimmedName} for ${business.name}.`;
       const notifResult = db
         .prepare(
           `INSERT INTO notifications (user_id, booking_id, title, message, type, is_read, created_at)
@@ -1316,12 +1510,20 @@ async function startServer() {
       const booking = db
         .prepare(
           `SELECT bk.*, b.name AS business_name, b.category AS business_category,
-                  b.area AS business_area, b.phone AS business_phone
+                  b.area AS business_area, b.phone AS business_phone,
+                  b.owner_id AS business_owner_id,
+                  ou.email AS business_owner_email,
+                  COALESCE(NULLIF(b.owner_display_name, ''), ou.name) AS business_owner_name
            FROM bookings bk
            JOIN businesses b ON bk.business_id = b.id
+           LEFT JOIN users ou ON b.owner_id = ou.id
            WHERE bk.id = ?`
         )
-        .get(newBookingId);
+        .get(newBookingId) as Record<string, unknown>;
+
+      const cacheEntry = { business: booking, expiresAt: nowMs + 30_000 };
+      if (idempKey) recentShopCreations.set(idempKey, cacheEntry);
+      recentShopCreations.set(sigKey, cacheEntry);
 
       // Push real-time SSE events immediately to both owner and customer
       emitRealtimeEvent(business.owner_id, {
@@ -1611,6 +1813,14 @@ async function startServer() {
         db.prepare(
           'UPDATE bookings SET status = ?, updated_at = ?, completed_at = COALESCE(completed_at, ?), amount_paid = COALESCE(?, amount_paid) WHERE id = ?'
         ).run(status, nowIso, nowIso, numericAmount, bookingId);
+      } else if (status === 'Accepted') {
+        db.prepare(
+          'UPDATE bookings SET status = ?, updated_at = ?, accepted_at = COALESCE(accepted_at, ?) WHERE id = ?'
+        ).run(status, nowIso, nowIso, bookingId);
+      } else if (status === 'Rejected') {
+        db.prepare(
+          'UPDATE bookings SET status = ?, updated_at = ?, rejected_at = COALESCE(rejected_at, ?) WHERE id = ?'
+        ).run(status, nowIso, nowIso, bookingId);
       } else {
         db.prepare('UPDATE bookings SET status = ?, updated_at = ? WHERE id = ?').run(
           status,
@@ -1633,12 +1843,12 @@ async function startServer() {
             : status === 'Rejected'
               ? {
                   title: 'Request Rejected',
-                  message: `Sorry, your request has been rejected by ${bookingRow.business_name}.`,
+                  message: `Your request has been rejected by ${bookingRow.business_name}.`,
                   type: 'request_rejected',
                 }
               : {
-                  title: 'Request Completed',
-                  message: `Your request with ${bookingRow.business_name} has been marked as completed.`,
+                  title: 'Service Completed',
+                  message: `Your service request from ${bookingRow.business_name} has been completed.`,
                   type: 'request_completed',
                 };
 

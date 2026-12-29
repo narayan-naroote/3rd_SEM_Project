@@ -23,6 +23,8 @@ export function getDb(): DatabaseSync {
   const dbPath = path.resolve(process.cwd(), 'marketplace.db');
   const db = new DatabaseSync(dbPath);
   db.exec('PRAGMA foreign_keys = ON;');
+  db.exec('PRAGMA journal_mode = WAL;');
+  db.exec('PRAGMA busy_timeout = 5000;');
 
   // Create relational schema matching project requirements
   db.exec(`
@@ -67,6 +69,8 @@ export function getDb(): DatabaseSync {
       message TEXT NOT NULL,
       status TEXT NOT NULL DEFAULT 'Pending' CHECK (status IN ('Pending', 'Accepted', 'Rejected', 'Completed', 'Cancelled')),
       amount_paid REAL,
+      accepted_at TEXT,
+      rejected_at TEXT,
       completed_at TEXT,
       created_at TEXT NOT NULL,
       updated_at TEXT,
@@ -140,6 +144,12 @@ function ensureUserProfileColumns(db: DatabaseSync): void {
   }
   if (!columns.some((col) => col.name === 'address')) {
     db.exec('ALTER TABLE users ADD COLUMN address TEXT;');
+  }
+  if (!columns.some((col) => col.name === 'city')) {
+    db.exec('ALTER TABLE users ADD COLUMN city TEXT;');
+  }
+  if (!columns.some((col) => col.name === 'bio')) {
+    db.exec('ALTER TABLE users ADD COLUMN bio TEXT;');
   }
 }
 
@@ -242,6 +252,12 @@ function ensureBookingsAndNotificationsSchema(db: DatabaseSync): void {
     if (!bkCols.some((c) => c.name === 'completed_at')) {
       db.exec('ALTER TABLE bookings ADD COLUMN completed_at TEXT;');
     }
+    if (!bkCols.some((c) => c.name === 'accepted_at')) {
+      db.exec('ALTER TABLE bookings ADD COLUMN accepted_at TEXT;');
+    }
+    if (!bkCols.some((c) => c.name === 'rejected_at')) {
+      db.exec('ALTER TABLE bookings ADD COLUMN rejected_at TEXT;');
+    }
   }
 
   const notifCols = db.prepare('PRAGMA table_info(notifications)').all() as Array<{ name: string }>;
@@ -328,9 +344,10 @@ function ensureUser(
   profileImage: string,
   createdAt: string
 ): number {
+  const normalizedEmail = email.trim().toLowerCase();
   const existing = db
-    .prepare('SELECT id FROM users WHERE email = ?')
-    .get(email) as { id: number } | undefined;
+    .prepare('SELECT id FROM users WHERE LOWER(TRIM(email)) = ?')
+    .get(normalizedEmail) as { id: number } | undefined;
 
   if (existing) {
     return existing.id;
@@ -340,7 +357,7 @@ function ensureUser(
     .prepare(
       'INSERT INTO users (name, email, password_hash, role, profile_image, created_at) VALUES (?, ?, ?, ?, ?, ?)'
     )
-    .run(name, email, hashPassword(password), role, profileImage, createdAt);
+    .run(name.trim(), normalizedEmail, hashPassword(password), role, profileImage, createdAt);
 
   return Number(inserted.lastInsertRowid);
 }

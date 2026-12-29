@@ -1,8 +1,9 @@
-import { useEffect, useState, type FormEvent } from 'react';
+import { useEffect, useRef, useState, type FormEvent } from 'react';
 import { Clock, MapPin, Phone, Star, X } from 'lucide-react';
 import { apiRequest } from '../utils/api';
 import {
   formatRequestId,
+  mergeBookings,
   saveBookingToStorage,
   type RequestReceiptData,
 } from '../utils/bookingStorage';
@@ -17,9 +18,11 @@ import { formatIstReceiptTimestamp, getShopStatusSummary } from '../utils/timeIs
 import {
   type AuthUser,
   type Booking,
+  type BookingStatus,
   type Business,
   type EmailDeliveryResult,
   type Review,
+  type ShopId,
 } from '../types/marketplace';
 import { OwnerAvatar } from './OwnerAvatar';
 import { ShopImage } from './ShopImage';
@@ -30,6 +33,7 @@ interface BusinessDetailModalProps {
   user: AuthUser | null;
   token: string | null;
   nowTick?: Date;
+  liveBookingEvent?: { seq: number; booking: Booking } | null;
   onClose: () => void;
   onRequireCustomerAuth: () => void;
   onBookingCreated: (
@@ -42,7 +46,7 @@ interface BusinessDetailModalProps {
 
 /**
  * Modal displaying shop banner, owner avatar, full business details,
- * "Request Service / Book Slot" form, and Customer Reviews.
+ * "Request Service / Book Slot" form, Customer Reviews, and Customer Service Requests.
  */
 export function BusinessDetailModal({
   business,
@@ -50,6 +54,7 @@ export function BusinessDetailModal({
   user,
   token,
   nowTick: externalNowTick,
+  liveBookingEvent,
   onClose,
   onRequireCustomerAuth,
   onBookingCreated,
@@ -63,10 +68,16 @@ export function BusinessDetailModal({
 
   // Booking form state
   const [customerName, setCustomerName] = useState(user?.name ?? '');
-  const [phone, setPhone] = useState('');
+  const [phone, setPhone] = useState(user?.phone ?? '');
   const [preferredDate, setPreferredDate] = useState('');
   const [message, setMessage] = useState('');
   const [submitting, setSubmitting] = useState(false);
+  const submittingBookingRef = useRef(false);
+  const bookingRequestIdRef = useRef<string>(
+    typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+      ? crypto.randomUUID()
+      : `${Date.now()}-${Math.random().toString(36).slice(2, 10)}`
+  );
   const [error, setError] = useState<string | null>(null);
 
   // Reviews state
@@ -76,6 +87,85 @@ export function BusinessDetailModal({
   const [reviewComment, setReviewComment] = useState('');
   const [submittingReview, setSubmittingReview] = useState(false);
   const [reviewError, setReviewError] = useState<string | null>(null);
+
+  // Scoped service requests displayed below Customer Reviews
+  const [shopBookings, setShopBookings] = useState<Booking[]>([]);
+  const [loadingShopBookings, setLoadingShopBookings] = useState(false);
+  const [shopBookingsError, setShopBookingsError] = useState<string | null>(null);
+  const [isShopOwner, setIsShopOwner] = useState(false);
+  const [updatingRequestId, setUpdatingRequestId] = useState<ShopId | null>(null);
+
+  // Load real service requests for this business (owner sees all for their shop; customer sees own)
+  useEffect(() => {
+    if (!user || !token) {
+      setShopBookings([]);
+      setIsShopOwner(false);
+      setShopBookingsError(null);
+      return;
+    }
+
+    let active = true;
+    const resolvedShop = getShopById(business.id, allShops) ?? business;
+    const encodedId = encodeURIComponent(String(resolvedShop.id));
+    setLoadingShopBookings(true);
+    setShopBookingsError(null);
+
+    apiRequest<{ bookings: Booking[]; isShopOwner: boolean }>(
+      `/api/businesses/${encodedId}/bookings`,
+      { token }
+    )
+      .then((res) => {
+        if (!active) return;
+        setShopBookings(res.bookings);
+        setIsShopOwner(Boolean(res.isShopOwner));
+      })
+      .catch((err) => {
+        if (!active) return;
+        setShopBookingsError(
+          err instanceof Error ? err.message : 'Unable to load service requests for this shop.'
+        );
+      })
+      .finally(() => {
+        if (active) setLoadingShopBookings(false);
+      });
+
+    return () => {
+      active = false;
+    };
+  }, [business, allShops, user, token]);
+
+  // Sync live booking events matching this shop in real time
+  useEffect(() => {
+    if (!liveBookingEvent || !user) return;
+    const incoming = liveBookingEvent.booking;
+    if (!idsMatch(incoming.business_id, liveBusiness.id)) return;
+    if (isShopOwner || String(incoming.customer_id) === String(user.id)) {
+      setShopBookings((prev) => mergeBookings([incoming], prev));
+    }
+  }, [liveBookingEvent, liveBusiness.id, isShopOwner, user]);
+
+  async function handleModalStatusUpdate(bookingId: ShopId, nextStatus: BookingStatus) {
+    if (!token) return;
+    setUpdatingRequestId(bookingId);
+    setShopBookingsError(null);
+    try {
+      const res = await apiRequest<{ booking: Booking }>(
+        `/api/bookings/${encodeURIComponent(String(bookingId))}/status`,
+        {
+          method: 'PATCH',
+          token,
+          body: { status: nextStatus },
+        }
+      );
+      setShopBookings((prev) => mergeBookings([res.booking], prev));
+    } catch (err) {
+      setShopBookingsError(
+        err instanceof Error ? err.message : 'Could not update request status.'
+      );
+    } finally {
+      setUpdatingRequestId(null);
+    }
+  }
 
   // Fallback 60-second timer if modal is rendered without an external tick
   useEffect(() => {
@@ -152,6 +242,7 @@ export function BusinessDetailModal({
 
   async function handleBookingSubmit(event: FormEvent) {
     event.preventDefault();
+    if (submittingBookingRef.current) return;
     if (!token || !user || user.role !== 'customer') {
       onRequireCustomerAuth();
       return;
@@ -174,74 +265,45 @@ export function BusinessDetailModal({
       return;
     }
 
+    submittingBookingRef.current = true;
     setError(null);
     setSubmitting(true);
 
     try {
-      let savedBooking: Booking;
-      let emailStatus: EmailDeliveryResult | undefined;
-
-      try {
-        const res = await apiRequest<{ booking: Booking; emailStatus?: EmailDeliveryResult }>(
-          '/api/bookings',
-          {
-            method: 'POST',
-            token,
-            body: {
-              business_id: matchedShop.id,
-              customer_name: trimmedName,
-              phone: trimmedPhone,
-              preferred_date: trimmedDate,
-              message: trimmedMessage,
-            },
-          }
-        );
-        emailStatus = res.emailStatus;
-        savedBooking = {
-          ...res.booking,
-          business_id: res.booking.business_id ?? matchedShop.id,
-          business_name: res.booking.business_name || matchedShop.name,
-          business_category: res.booking.business_category || matchedShop.category,
-          business_area: res.booking.business_area || matchedShop.area,
-          business_phone: res.booking.business_phone || matchedShop.phone,
-        };
-      } catch (apiErr) {
-        const errMsg = apiErr instanceof Error ? apiErr.message : '';
-        const isMissingOnServer =
-          /does not exist|not found|valid business id|invalid business id|failed to fetch|network/i.test(
-            errMsg
-          );
-
-        // If this shop exists in localStorage/live state (e.g. registered locally or after DB reset),
-        // persist the request directly in localStorage instead of failing with "Selected business does not exist."
-        if (isMissingOnServer) {
-          savedBooking = {
-            id: createShopId(),
-            business_id: String(matchedShop.id),
-            business_name: matchedShop.name,
-            business_category: matchedShop.category,
-            business_area: matchedShop.area,
-            business_phone: matchedShop.phone,
-            customer_id: user.id,
+      const res = await apiRequest<{ booking: Booking; emailStatus?: EmailDeliveryResult }>(
+        '/api/bookings',
+        {
+          method: 'POST',
+          token,
+          body: {
+            business_id: matchedShop.id,
             customer_name: trimmedName,
             phone: trimmedPhone,
             preferred_date: trimmedDate,
             message: trimmedMessage,
-            status: 'Pending',
-            created_at: new Date().toISOString(),
-          };
-        } else {
-          throw apiErr;
+            client_request_id: bookingRequestIdRef.current,
+          },
         }
-      }
+      );
 
-      // Persist request to localStorage alongside shops BEFORE triggering the success overlay
+      const emailStatus = res.emailStatus;
+      const savedBooking: Booking = {
+        ...res.booking,
+        business_id: res.booking.business_id ?? matchedShop.id,
+        business_name: res.booking.business_name || matchedShop.name,
+        business_category: res.booking.business_category || matchedShop.category,
+        business_area: res.booking.business_area || matchedShop.area,
+        business_phone: res.booking.business_phone || matchedShop.phone,
+      };
+
+      // Cache confirmed server request locally and update the in-modal list immediately
       saveBookingToStorage(savedBooking);
+      setShopBookings((prev) => mergeBookings([savedBooking], prev));
 
       const receipt: RequestReceiptData = {
         requestId: formatRequestId(savedBooking.id),
         shopName: matchedShop.name,
-        ownerName: matchedShop.owner_name || 'Local Business Owner',
+        ownerName: savedBooking.business_owner_name || matchedShop.owner_name || 'Local Business Owner',
         serviceRequested: trimmedMessage
           ? `${matchedShop.category} · ${trimmedMessage}`
           : matchedShop.category,
@@ -249,17 +311,22 @@ export function BusinessDetailModal({
         submittedAtIst: formatIstReceiptTimestamp(savedBooking.created_at || new Date()),
       };
 
-      // Reset/clear all request form fields automatically after successful save
+      // Rotate idempotency key and reset form fields automatically after successful save
+      bookingRequestIdRef.current =
+        typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+          ? crypto.randomUUID()
+          : `${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
       setCustomerName(user.name);
-      setPhone('');
+      setPhone(user.phone ?? '');
       setPreferredDate('');
       setMessage('');
 
-      // Trigger the full-screen PhonePe/Google Pay-style confirmation overlay
+      // Trigger the full-screen confirmation overlay
       onBookingCreated(savedBooking, receipt, emailStatus);
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Could not submit booking request.');
+      setError(err instanceof Error ? err.message : 'Could not submit service request. Please try again.');
     } finally {
+      submittingBookingRef.current = false;
       setSubmitting(false);
     }
   }
@@ -747,6 +814,154 @@ export function BusinessDetailModal({
                     <p className="text-sm text-slate-600 leading-relaxed">{review.comment}</p>
                   </div>
                 ))}
+              </div>
+            )}
+          </div>
+
+          {/* Customer Service Requests Section (directly below Customer Reviews) */}
+          <div className="pt-6 border-t border-slate-200 space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <h3 className="text-base font-bold text-slate-900">
+                Customer Service Requests{' '}
+                {user && (
+                  <span className="text-sm font-normal text-slate-500 tabular-nums">
+                    ({shopBookings.length})
+                  </span>
+                )}
+              </h3>
+              {isShopOwner && (
+                <span className="text-[11px] font-semibold text-blue-700 bg-blue-50 border border-blue-200 px-2 py-0.5 rounded-md">
+                  Business Owner View
+                </span>
+              )}
+            </div>
+
+            {!user || !token ? (
+              <div className="p-4 bg-slate-50 border border-slate-200 rounded-lg text-xs sm:text-sm text-slate-600">
+                Sign in to view your submitted service requests for this business.
+              </div>
+            ) : loadingShopBookings ? (
+              <p className="text-sm text-slate-500">Loading service requests...</p>
+            ) : shopBookingsError ? (
+              <div
+                role="alert"
+                className="p-3 text-xs sm:text-sm text-red-800 bg-red-50 border border-red-200 rounded-lg"
+              >
+                {shopBookingsError}
+              </div>
+            ) : shopBookings.length === 0 ? (
+              <div className="p-4 bg-slate-50 border border-slate-200 rounded-lg text-xs sm:text-sm text-slate-600">
+                {isShopOwner
+                  ? 'No customer service requests for this shop yet.'
+                  : 'You have not sent any service requests to this shop yet.'}
+              </div>
+            ) : (
+              <div className="space-y-3">
+                {shopBookings.map((reqItem) => {
+                  const statusClasses =
+                    reqItem.status === 'Completed'
+                      ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                      : reqItem.status === 'Accepted'
+                        ? 'bg-blue-50 text-blue-700 border-blue-200'
+                        : reqItem.status === 'Rejected'
+                          ? 'bg-red-50 text-red-700 border-red-200'
+                          : reqItem.status === 'Cancelled'
+                            ? 'bg-slate-100 text-slate-600 border-slate-200'
+                            : 'bg-amber-50 text-amber-800 border-amber-200';
+                  const isUpdating = String(updatingRequestId) === String(reqItem.id);
+
+                  return (
+                    <article
+                      key={reqItem.id}
+                      className="p-4 bg-white border border-slate-200 rounded-xl shadow-xs space-y-2.5"
+                    >
+                      <div className="flex flex-wrap items-start justify-between gap-2">
+                        <div className="space-y-0.5 min-w-0">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <span className="text-sm font-bold text-slate-900">
+                              {reqItem.customer_name}
+                            </span>
+                            <span
+                              className={`inline-flex items-center px-2 py-0.5 rounded-md text-[11px] font-semibold border ${statusClasses}`}
+                            >
+                              {reqItem.status}
+                            </span>
+                            <span className="text-[11px] font-mono text-slate-400 tabular-nums">
+                              {formatRequestId(reqItem.id)}
+                            </span>
+                          </div>
+                          <p className="text-xs text-slate-600 break-all">
+                            {reqItem.customer_email || 'Email not provided'}
+                            {reqItem.phone ? (
+                              <>
+                                {' '}
+                                <span aria-hidden="true">·</span>{' '}
+                                <span className="font-mono tabular-nums">{reqItem.phone}</span>
+                              </>
+                            ) : null}
+                          </p>
+                        </div>
+
+                        <span className="text-xs text-slate-500 tabular-nums shrink-0">
+                          {formatIstReceiptTimestamp(reqItem.created_at)}
+                        </span>
+                      </div>
+
+                      <div className="space-y-1 text-xs sm:text-sm">
+                        <p className="text-slate-600">
+                          <span className="font-semibold text-slate-800">Service:</span>{' '}
+                          {reqItem.business_category || liveBusiness.category}
+                          {reqItem.preferred_date ? (
+                            <>
+                              {' '}
+                              <span aria-hidden="true">·</span>{' '}
+                              <span className="font-semibold text-slate-800">Preferred slot:</span>{' '}
+                              {reqItem.preferred_date}
+                            </>
+                          ) : null}
+                        </p>
+                        <p className="text-slate-700 leading-relaxed whitespace-pre-wrap">
+                          {reqItem.message}
+                        </p>
+                      </div>
+
+                      {isShopOwner && (
+                        <div className="pt-2 border-t border-slate-100 flex flex-wrap items-center gap-2">
+                          {reqItem.status === 'Pending' && (
+                            <>
+                              <button
+                                type="button"
+                                disabled={isUpdating}
+                                onClick={() => handleModalStatusUpdate(reqItem.id, 'Accepted')}
+                                className="px-3 py-1.5 text-xs font-semibold text-white bg-emerald-600 hover:bg-emerald-700 disabled:opacity-60 rounded-lg transition-colors"
+                              >
+                                Accept Request
+                              </button>
+                              <button
+                                type="button"
+                                disabled={isUpdating}
+                                onClick={() => handleModalStatusUpdate(reqItem.id, 'Rejected')}
+                                className="px-3 py-1.5 text-xs font-semibold text-red-700 bg-red-50 hover:bg-red-100 border border-red-200 disabled:opacity-60 rounded-lg transition-colors"
+                              >
+                                Reject Request
+                              </button>
+                            </>
+                          )}
+                          {reqItem.status === 'Accepted' && (
+                            <button
+                              type="button"
+                              disabled={isUpdating}
+                              onClick={() => handleModalStatusUpdate(reqItem.id, 'Completed')}
+                              className="px-3 py-1.5 text-xs font-semibold text-white bg-blue-700 hover:bg-blue-800 disabled:opacity-60 rounded-lg transition-colors"
+                            >
+                              Mark as Complete
+                            </button>
+                          )}
+                        </div>
+                      )}
+                    </article>
+                  );
+                })}
               </div>
             )}
           </div>

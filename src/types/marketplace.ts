@@ -36,6 +36,8 @@ export const BUSINESS_CATEGORIES = [
 
 export const DEFAULT_SHOP_IMAGE = '/defaults/shop-default.svg';
 export const DEFAULT_OWNER_AVATAR = '/src/assets/images/owner_avatar_default_1797527271024.jpg';
+export const DEFAULT_CUSTOMER_AVATAR_URL = '/defaults/avatar-customer.svg';
+export const DEFAULT_OWNER_AVATAR_URL = '/defaults/avatar-owner.svg';
 
 export interface AuthUser {
   id: number;
@@ -44,7 +46,27 @@ export interface AuthUser {
   role: UserRole;
   phone?: string;
   address?: string;
+  city?: string;
+  bio?: string;
   profile_image?: string;
+  avatar?: string;
+  createdAt?: string;
+}
+
+export function getDefaultAvatarForRole(role?: UserRole): string {
+  return role === 'owner' ? DEFAULT_OWNER_AVATAR_URL : DEFAULT_CUSTOMER_AVATAR_URL;
+}
+
+export function resolveUserAvatar(
+  user?: Pick<AuthUser, 'role' | 'profile_image'> | null
+): string {
+  const raw = user?.profile_image?.trim() || '';
+  if (!raw) return getDefaultAvatarForRole(user?.role);
+  // Treat the legacy shared placeholder JPG as default for customers so they get the crisp SVG avatar
+  if (user?.role === 'customer' && raw === DEFAULT_OWNER_AVATAR) {
+    return DEFAULT_CUSTOMER_AVATAR_URL;
+  }
+  return raw;
 }
 
 export type ShopId = string | number;
@@ -97,6 +119,7 @@ export interface Booking {
   business_phone?: string;
   business_owner_id?: number;
   business_owner_name?: string;
+  business_owner_email?: string;
   business_owner_profile_image?: string;
   customer_id: number;
   customer_name: string;
@@ -106,6 +129,8 @@ export interface Booking {
   message: string;
   status: BookingStatus;
   amount_paid?: number | null;
+  accepted_at?: string | null;
+  rejected_at?: string | null;
   completed_at?: string | null;
   created_at: string;
   updated_at?: string;

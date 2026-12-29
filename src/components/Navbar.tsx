@@ -1,8 +1,9 @@
 import { useEffect, useRef, useState } from 'react';
-import { Bell, CheckCheck, Clock, LogOut } from 'lucide-react';
+import { Bell, CheckCheck, ChevronDown, Clock, LayoutDashboard, LogOut, UserCircle2 } from 'lucide-react';
 import { getCurrentIstTime } from '../utils/timeIst';
 import type { AuthUser, Notification } from '../types/marketplace';
 import { BrandLogo } from './BrandLogo';
+import { UserAvatar } from './UserAvatar';
 
 export type AppPage = 'landing' | 'about' | 'customer' | 'owner' | 'auth';
 
@@ -13,6 +14,7 @@ interface NavbarProps {
   notifications: Notification[];
   unreadCount: number;
   onNavigate: (page: AppPage) => void;
+  onOpenProfile?: () => void;
   onLogout: () => void;
   onMarkNotificationRead: (id: number) => void;
   onMarkAllNotificationsRead: () => void;
@@ -31,24 +33,31 @@ export function Navbar({
   notifications,
   unreadCount,
   onNavigate,
+  onOpenProfile,
   onLogout,
   onMarkNotificationRead,
   onMarkAllNotificationsRead,
 }: NavbarProps) {
   const istClock = getCurrentIstTime(nowTick).formattedTime;
   const [dropdownOpen, setDropdownOpen] = useState(false);
+  const [accountMenuOpen, setAccountMenuOpen] = useState(false);
   const dropdownRef = useRef<HTMLDivElement>(null);
+  const accountMenuRef = useRef<HTMLDivElement>(null);
 
-  // Close notification dropdown on outside click or Escape key
+  // Close dropdowns on outside click or Escape key
   useEffect(() => {
     function handleClickOutside(event: MouseEvent) {
       if (dropdownRef.current && !dropdownRef.current.contains(event.target as Node)) {
         setDropdownOpen(false);
       }
+      if (accountMenuRef.current && !accountMenuRef.current.contains(event.target as Node)) {
+        setAccountMenuOpen(false);
+      }
     }
     function handleKeyDown(event: KeyboardEvent) {
       if (event.key === 'Escape') {
         setDropdownOpen(false);
+        setAccountMenuOpen(false);
       }
     }
 
@@ -272,21 +281,88 @@ export function Navbar({
           </div>
 
           {user ? (
-            <div className="flex items-center gap-2 shrink-0">
-              <span className="hidden sm:inline-block text-sm font-medium text-slate-700 max-w-[140px] truncate">
-                {user.name}
-              </span>
+            <div className="relative shrink-0" ref={accountMenuRef}>
               <button
                 type="button"
                 onClick={() => {
                   setDropdownOpen(false);
-                  onLogout();
+                  setAccountMenuOpen((prev) => !prev);
                 }}
-                className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs sm:text-sm font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-lg transition-colors whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600"
+                aria-label="Account menu"
+                aria-expanded={accountMenuOpen}
+                className="inline-flex items-center gap-2 pl-1 pr-2.5 py-1 rounded-full border border-slate-200 bg-white hover:bg-slate-50 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600"
               >
-                <LogOut className="w-3.5 h-3.5" aria-hidden="true" />
-                <span>Logout</span>
+                <UserAvatar user={user} sizeClass="w-8 h-8" />
+                <span className="hidden sm:inline-block text-sm font-medium text-slate-800 max-w-[140px] truncate">
+                  {user.role === 'owner'
+                    ? user.name?.trim() && !user.name.trim().includes('@')
+                      ? user.name.trim()
+                      : 'Business Owner'
+                    : user.name}
+                </span>
+                <ChevronDown className="w-3.5 h-3.5 text-slate-500 shrink-0" aria-hidden="true" />
               </button>
+
+              {accountMenuOpen && (
+                <div className="absolute right-0 mt-2 w-60 bg-white border border-slate-200 rounded-xl shadow-lg overflow-hidden z-50">
+                  <div className="px-4 py-3 border-b border-slate-100 flex items-center gap-3">
+                    <UserAvatar user={user} sizeClass="w-10 h-10" />
+                    <div className="min-w-0">
+                      <p className="text-sm font-bold text-slate-900 truncate">
+                        {user.role === 'owner'
+                          ? user.name?.trim() && !user.name.trim().includes('@')
+                            ? user.name.trim()
+                            : 'Business Owner'
+                          : user.name}
+                      </p>
+                      <p className="text-xs text-slate-500 truncate">{user.email}</p>
+                      <span className="inline-block mt-1 text-[10px] font-semibold uppercase tracking-wider text-blue-700">
+                        {user.role === 'owner' ? 'Business Owner' : 'Customer'}
+                      </span>
+                    </div>
+                  </div>
+                  <div className="p-1.5 space-y-0.5">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setAccountMenuOpen(false);
+                        if (onOpenProfile) {
+                          onOpenProfile();
+                        } else {
+                          onNavigate(user.role === 'owner' ? 'owner' : 'customer');
+                        }
+                      }}
+                      className="w-full flex items-center gap-2.5 px-3 py-2 text-sm font-medium text-slate-700 hover:bg-blue-50 hover:text-blue-800 rounded-lg transition-colors text-left"
+                    >
+                      <UserCircle2 className="w-4 h-4 shrink-0" aria-hidden="true" />
+                      <span>My Profile</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setAccountMenuOpen(false);
+                        onNavigate(user.role === 'owner' ? 'owner' : 'customer');
+                      }}
+                      className="w-full flex items-center gap-2.5 px-3 py-2 text-sm font-medium text-slate-700 hover:bg-slate-100 rounded-lg transition-colors text-left"
+                    >
+                      <LayoutDashboard className="w-4 h-4 shrink-0" aria-hidden="true" />
+                      <span>My Dashboard</span>
+                    </button>
+                    <div className="my-1 border-t border-slate-100" />
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setAccountMenuOpen(false);
+                        onLogout();
+                      }}
+                      className="w-full flex items-center gap-2.5 px-3 py-2 text-sm font-medium text-red-700 hover:bg-red-50 rounded-lg transition-colors text-left"
+                    >
+                      <LogOut className="w-4 h-4 shrink-0" aria-hidden="true" />
+                      <span>Logout</span>
+                    </button>
+                  </div>
+                </div>
+              )}
             </div>
           ) : (
             <button

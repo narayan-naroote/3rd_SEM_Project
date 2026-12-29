@@ -289,6 +289,106 @@ export function compressImageToDataUrl(
   });
 }
 
+const MAX_OPTIMIZED_SHOP_BYTES = 2 * 1024 * 1024;
+const SKIP_REENCODE_BYTES = 180 * 1024;
+
+/**
+ * Resizes and compresses a shop image File into a compact WebP (or JPEG fallback) File
+ * before uploading, keeping strong visual quality while staying well under 2 MB.
+ * Uses an object URL instead of FileReader Base64 to avoid extra memory/CPU spikes.
+ */
+export async function compressImageToFile(
+  file: File,
+  options: {
+    maxWidth?: number;
+    maxHeight?: number;
+    quality?: number;
+    maxBytes?: number;
+  } = {}
+): Promise<File> {
+  const maxWidth = options.maxWidth ?? 1024;
+  const maxHeight = options.maxHeight ?? 1024;
+  const baseQuality = options.quality ?? 0.8;
+  const maxBytes = options.maxBytes ?? MAX_OPTIMIZED_SHOP_BYTES;
+
+  // Fast path: already small JPEG/WebP within byte budget
+  if (
+    file.size <= SKIP_REENCODE_BYTES &&
+    (file.type === 'image/webp' || file.type === 'image/jpeg')
+  ) {
+    return file;
+  }
+
+  const objectUrl = URL.createObjectURL(file);
+  try {
+    const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+      const el = new Image();
+      el.onload = () => resolve(el);
+      el.onerror = () => reject(new Error('Could not read the selected image file.'));
+      el.src = objectUrl;
+    });
+
+    const widthScale = img.naturalWidth > maxWidth ? maxWidth / img.naturalWidth : 1;
+    const heightScale = img.naturalHeight > maxHeight ? maxHeight / img.naturalHeight : 1;
+    const scale = Math.min(widthScale, heightScale, 1);
+    const targetWidth = Math.max(1, Math.round(img.naturalWidth * scale));
+    const targetHeight = Math.max(1, Math.round(img.naturalHeight * scale));
+
+    // If image already fits within target dimensions and is small, skip re-encoding
+    if (scale === 1 && file.size <= SKIP_REENCODE_BYTES) {
+      return file;
+    }
+
+    const canvas = document.createElement('canvas');
+    canvas.width = targetWidth;
+    canvas.height = targetHeight;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return file;
+
+    ctx.drawImage(img, 0, 0, targetWidth, targetHeight);
+
+    const encode = (mime: string, q: number): Promise<Blob | null> =>
+      new Promise((resolve) => canvas.toBlob(resolve, mime, q));
+
+    // Try WebP first (smallest at equivalent quality), fall back to JPEG if unsupported
+    const candidates: Array<{ mime: string; ext: string }> = [
+      { mime: 'image/webp', ext: '.webp' },
+      { mime: 'image/jpeg', ext: '.jpg' },
+    ];
+    const qualitySteps = [baseQuality, Math.max(0.55, baseQuality - 0.14), 0.55];
+
+    let bestBlob: Blob | null = null;
+    let bestExt = '.jpg';
+
+    for (const candidate of candidates) {
+      for (const q of qualitySteps) {
+        const blob = await encode(candidate.mime, q);
+        if (!blob || blob.size === 0 || (candidate.mime === 'image/webp' && blob.type !== 'image/webp')) {
+          break;
+        }
+        bestBlob = blob;
+        bestExt = candidate.ext;
+        if (blob.size <= maxBytes) break;
+      }
+      if (bestBlob && bestBlob.size <= maxBytes) break;
+    }
+
+    if (!bestBlob) return file;
+    // Keep original if it was already smaller AND within maxBytes
+    if (bestBlob.size >= file.size && file.size <= maxBytes) {
+      return file;
+    }
+
+    const baseName = file.name.replace(/\.[^.]+$/, '') || 'shop-photo';
+    return new File([bestBlob], `${baseName}${bestExt}`, {
+      type: bestBlob.type || (bestExt === '.webp' ? 'image/webp' : 'image/jpeg'),
+      lastModified: Date.now(),
+    });
+  } finally {
+    URL.revokeObjectURL(objectUrl);
+  }
+}
+
 /**
  * Filters a shop list client-side matching search text, category, and live IST Open status.
  */

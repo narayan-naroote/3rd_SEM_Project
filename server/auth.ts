@@ -4,7 +4,345 @@ import { getDb } from './db.ts';
 import type { AuthUser, UserRole } from '../src/types/marketplace.ts';
 
 export const SESSION_COOKIE_NAME = 'marketplace_session';
+export const AUTH_USER_TABLE = 'users';
+export const AUTH_STORAGE_LABEL = `sqlite:marketplace.db (table: ${AUTH_USER_TABLE})`;
 const TOKEN_TTL_MS = 1000 * 60 * 60 * 24 * 7; // 7 days
+const EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/;
+
+export function isAuthDebugEnabled(): boolean {
+  return process.env.DEBUG_AUTH === 'true' || process.env.NODE_ENV !== 'production';
+}
+
+export function normalizeEmail(email: string): string {
+  return email.trim().toLowerCase();
+}
+
+export interface StoredUserRecord {
+  id: number;
+  name: string;
+  email: string;
+  password_hash: string;
+  role: UserRole;
+  phone: string | null;
+  address: string | null;
+  city: string | null;
+  bio: string | null;
+  profile_image: string;
+  created_at: string;
+}
+
+export function getDefaultAvatarUrl(role: UserRole): string {
+  return role === 'owner' ? '/defaults/avatar-owner.svg' : '/defaults/avatar-customer.svg';
+}
+
+export function mapRecordToAuthUser(row: Omit<StoredUserRecord, 'password_hash'>): AuthUser {
+  const safeRole: UserRole = row.role === 'owner' ? 'owner' : 'customer';
+  const rawImg = typeof row.profile_image === 'string' ? row.profile_image.trim() : '';
+  const avatar =
+    !rawImg ||
+    (safeRole === 'customer' &&
+      rawImg === '/src/assets/images/owner_avatar_default_1797527271024.jpg')
+      ? getDefaultAvatarUrl(safeRole)
+      : rawImg;
+  const safeEmail = typeof row.email === 'string' ? normalizeEmail(row.email) : '';
+  const safeName = typeof row.name === 'string' ? row.name.trim() : '';
+  return {
+    id: row.id,
+    name: safeName,
+    email: safeEmail,
+    role: safeRole,
+    phone: typeof row.phone === 'string' ? row.phone : '',
+    address: typeof row.address === 'string' ? row.address : '',
+    city: typeof row.city === 'string' ? row.city : '',
+    bio: typeof row.bio === 'string' ? row.bio : '',
+    profile_image: avatar,
+    avatar,
+    createdAt: row.created_at || new Date().toISOString(),
+  };
+}
+
+export function getSavedUserCount(): number {
+  const db = getDb();
+  const row = db
+    .prepare(`SELECT COUNT(*) AS count FROM ${AUTH_USER_TABLE}`)
+    .get() as { count: number } | undefined;
+  return row ? Number(row.count) : 0;
+}
+
+export function findUserRecordByEmail(rawEmail: string): StoredUserRecord | undefined {
+  const db = getDb();
+  const normalized = normalizeEmail(rawEmail);
+  return db
+    .prepare(
+      `SELECT id, name, email, password_hash, role, phone, address, city, bio, profile_image, created_at
+       FROM ${AUTH_USER_TABLE}
+       WHERE LOWER(TRIM(email)) = ?`
+    )
+    .get(normalized) as StoredUserRecord | undefined;
+}
+
+export interface AuthServiceDebugInfo {
+  storage: string;
+  totalUsers: number;
+}
+
+export type AuthServiceResult =
+  | {
+      ok: true;
+      user: AuthUser;
+      token: string;
+      debug?: AuthServiceDebugInfo;
+    }
+  | {
+      ok: false;
+      status: number;
+      code:
+        | 'VALIDATION_ERROR'
+        | 'INVALID_EMAIL'
+        | 'EMAIL_EXISTS'
+        | 'EMAIL_NOT_FOUND'
+        | 'WRONG_PASSWORD'
+        | 'STORAGE_ERROR';
+      error: string;
+      debug?: AuthServiceDebugInfo;
+    };
+
+/**
+ * Single shared Sign-Up path writing normalized user records to SQLite `users` table.
+ * Verifies persistence by reading the inserted row back before returning success.
+ */
+export function registerUserRecord(input: {
+  name: unknown;
+  email: unknown;
+  password: unknown;
+  role: unknown;
+  profileImage?: string;
+}): AuthServiceResult {
+  const debugEnabled = isAuthDebugEnabled();
+  const { name, email, password, role, profileImage = '' } = input;
+
+  if (typeof name !== 'string' || !name.trim() || name.trim().length > 100) {
+    return {
+      ok: false,
+      status: 400,
+      code: 'VALIDATION_ERROR',
+      error: 'Full name is required (max 100 characters).',
+    };
+  }
+  if (typeof email !== 'string' || !EMAIL_REGEX.test(normalizeEmail(email))) {
+    return {
+      ok: false,
+      status: 400,
+      code: 'INVALID_EMAIL',
+      error: 'Please enter a valid email address (e.g. name@example.com).',
+    };
+  }
+  const passwordError = validatePasswordStrength(password);
+  if (passwordError) {
+    return {
+      ok: false,
+      status: 400,
+      code: 'VALIDATION_ERROR',
+      error: passwordError,
+    };
+  }
+  const validRole: UserRole | null = role === 'customer' || role === 'owner' ? role : null;
+  if (!validRole) {
+    return {
+      ok: false,
+      status: 400,
+      code: 'VALIDATION_ERROR',
+      error: 'Role must be either "customer" or "owner".',
+    };
+  }
+
+  const normalizedEmail = normalizeEmail(email);
+
+  try {
+    const existing = findUserRecordByEmail(normalizedEmail);
+    if (existing) {
+      return {
+        ok: false,
+        status: 409,
+        code: 'EMAIL_EXISTS',
+        error: 'An account with this email already exists. Please sign in instead.',
+        debug: debugEnabled
+          ? { storage: AUTH_STORAGE_LABEL, totalUsers: getSavedUserCount() }
+          : undefined,
+      };
+    }
+
+    const db = getDb();
+    const passwordHash = hashPassword(password as string);
+    const createdAt = new Date().toISOString();
+    const finalAvatar = profileImage.trim() || getDefaultAvatarUrl(validRole);
+
+    const insertResult = db
+      .prepare(
+        `INSERT INTO ${AUTH_USER_TABLE}
+         (name, email, password_hash, role, phone, address, city, bio, profile_image, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      )
+      .run(
+        name.trim(),
+        normalizedEmail,
+        passwordHash,
+        validRole,
+        '',
+        '',
+        '',
+        '',
+        finalAvatar,
+        createdAt
+      );
+
+    // Confirm the write actually persisted in the single shared table
+    const persisted = db
+      .prepare(
+        `SELECT id, name, email, role, phone, address, city, bio, profile_image, created_at
+         FROM ${AUTH_USER_TABLE}
+         WHERE id = ?`
+      )
+      .get(Number(insertResult.lastInsertRowid)) as
+      | Omit<StoredUserRecord, 'password_hash'>
+      | undefined;
+
+    if (!persisted) {
+      return {
+        ok: false,
+        status: 500,
+        code: 'STORAGE_ERROR',
+        error: 'Account could not be confirmed in database storage. Please try again.',
+      };
+    }
+
+    const user = mapRecordToAuthUser(persisted);
+    const token = createAuthToken(user);
+    const totalUsers = getSavedUserCount();
+
+    if (debugEnabled) {
+      console.log(
+        `[DEBUG_AUTH][REGISTER] storage=${AUTH_STORAGE_LABEL} totalUsers=${totalUsers} role=${user.role} email=${user.email}`
+      );
+    }
+
+    return {
+      ok: true,
+      user,
+      token,
+      debug: debugEnabled ? { storage: AUTH_STORAGE_LABEL, totalUsers } : undefined,
+    };
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    if (message.includes('UNIQUE constraint failed')) {
+      return {
+        ok: false,
+        status: 409,
+        code: 'EMAIL_EXISTS',
+        error: 'An account with this email already exists. Please sign in instead.',
+      };
+    }
+    console.error('[AUTH][REGISTER_ERROR]', err);
+    return {
+      ok: false,
+      status: 500,
+      code: 'STORAGE_ERROR',
+      error: 'Unable to save your account right now due to a database error. Please try again.',
+    };
+  }
+}
+
+/**
+ * Single shared Sign-In path reading from the exact same SQLite `users` table.
+ * Distinguishes clearly between no account found, wrong password, and DB/storage errors.
+ * Never filters by role so both customers and owners sign in seamlessly.
+ */
+export function authenticateUser(input: {
+  email: unknown;
+  password: unknown;
+}): AuthServiceResult {
+  const debugEnabled = isAuthDebugEnabled();
+  const { email, password } = input;
+
+  if (typeof email !== 'string' || typeof password !== 'string' || !email.trim() || !password) {
+    return {
+      ok: false,
+      status: 400,
+      code: 'VALIDATION_ERROR',
+      error: 'Please enter both your email address and password.',
+    };
+  }
+
+  const normalizedEmail = normalizeEmail(email);
+  if (!EMAIL_REGEX.test(normalizedEmail)) {
+    return {
+      ok: false,
+      status: 400,
+      code: 'INVALID_EMAIL',
+      error: 'Please enter a valid email address.',
+    };
+  }
+
+  try {
+    const totalUsers = getSavedUserCount();
+    const row = findUserRecordByEmail(normalizedEmail);
+
+    if (!row) {
+      if (debugEnabled) {
+        console.log(
+          `[DEBUG_AUTH][LOGIN] storage=${AUTH_STORAGE_LABEL} totalUsers=${totalUsers} result=EMAIL_NOT_FOUND email=${normalizedEmail}`
+        );
+      }
+      return {
+        ok: false,
+        status: 401,
+        code: 'EMAIL_NOT_FOUND',
+        error:
+          'No account found with this email address. Please check the spelling or create an account.',
+        debug: debugEnabled ? { storage: AUTH_STORAGE_LABEL, totalUsers } : undefined,
+      };
+    }
+
+    if (!verifyPassword(password, row.password_hash)) {
+      if (debugEnabled) {
+        console.log(
+          `[DEBUG_AUTH][LOGIN] storage=${AUTH_STORAGE_LABEL} totalUsers=${totalUsers} result=WRONG_PASSWORD email=${normalizedEmail}`
+        );
+      }
+      return {
+        ok: false,
+        status: 401,
+        code: 'WRONG_PASSWORD',
+        error: 'Incorrect password for this account. Please try again.',
+        debug: debugEnabled ? { storage: AUTH_STORAGE_LABEL, totalUsers } : undefined,
+      };
+    }
+
+    const user = mapRecordToAuthUser(row);
+    const token = createAuthToken(user);
+
+    if (debugEnabled) {
+      console.log(
+        `[DEBUG_AUTH][LOGIN] storage=${AUTH_STORAGE_LABEL} totalUsers=${totalUsers} result=OK role=${user.role} email=${user.email}`
+      );
+    }
+
+    return {
+      ok: true,
+      user,
+      token,
+      debug: debugEnabled ? { storage: AUTH_STORAGE_LABEL, totalUsers } : undefined,
+    };
+  } catch (err) {
+    console.error('[AUTH][LOGIN_ERROR]', err);
+    return {
+      ok: false,
+      status: 500,
+      code: 'STORAGE_ERROR',
+      error: 'Unable to sign in right now due to a database error. Please try again.',
+    };
+  }
+}
 
 export interface AuthenticatedRequest extends Request {
   user?: AuthUser;
@@ -197,13 +535,13 @@ function lookupSessionUser(rawToken: string): AuthUser | null {
   const tokenHash = hashSessionToken(rawToken);
   const row = db
     .prepare(
-      `SELECT u.id, u.name, u.email, u.role, u.phone, u.address, u.profile_image, s.expires_at
+      `SELECT u.id, u.name, u.email, u.role, u.phone, u.address, u.city, u.bio, u.profile_image, u.created_at, s.expires_at
        FROM sessions s
-       JOIN users u ON s.user_id = u.id
+       JOIN ${AUTH_USER_TABLE} u ON s.user_id = u.id
        WHERE s.token_hash = ?`
     )
     .get(tokenHash) as
-    | (AuthUser & {
+    | (Omit<StoredUserRecord, 'password_hash'> & {
         expires_at: string;
       })
     | undefined;
@@ -215,15 +553,7 @@ function lookupSessionUser(rawToken: string): AuthUser | null {
     return null;
   }
 
-  return {
-    id: row.id,
-    name: row.name,
-    email: row.email,
-    role: row.role,
-    phone: row.phone || '',
-    address: row.address || '',
-    profile_image: row.profile_image,
-  };
+  return mapRecordToAuthUser(row);
 }
 
 /**
@@ -243,12 +573,26 @@ export function requireAuth(req: AuthenticatedRequest, res: Response, next: Next
     return;
   }
 
-  const user = lookupSessionUser(extracted.token);
+  let user: AuthUser | null;
+  try {
+    user = lookupSessionUser(extracted.token);
+  } catch (err) {
+    console.error('[AUTH][SESSION_LOOKUP_ERROR]', err);
+    res.status(503).json({
+      code: 'STORAGE_ERROR',
+      error: 'Unable to load your account information right now. Please try again.',
+    });
+    return;
+  }
+
   if (!user) {
     if (extracted.source === 'cookie') {
-      clearSessionCookie(res);
+      clearSessionCookie(res, req);
     }
-    res.status(401).json({ error: 'Session expired or invalid. Please sign in again.' });
+    res.status(401).json({
+      code: 'SESSION_EXPIRED',
+      error: 'Session expired or invalid. Please sign in again.',
+    });
     return;
   }
 

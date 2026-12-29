@@ -7,7 +7,13 @@ import { CustomerPortal } from './components/CustomerPortal';
 import { LandingPage } from './components/LandingPage';
 import { Navbar, type AppPage } from './components/Navbar';
 import { OwnerPortal } from './components/OwnerPortal';
-import { apiRequest } from './utils/api';
+import {
+  ApiError,
+  apiRequest,
+  clearStoredAuthToken,
+  getStoredAuthToken,
+  saveStoredAuthToken,
+} from './utils/api';
 import { updateBookingStatusInStorage } from './utils/bookingStorage';
 import { calculateShopRating, loadAllReviewsFromStorage } from './utils/reviewStorage';
 import {
@@ -37,6 +43,7 @@ import type {
 function resolveRouteFromPath(pathname: string): {
   page: AppPage;
   customerMode: 'browse' | 'dashboard';
+  authMode?: 'login' | 'register';
 } {
   const clean = pathname.replace(/\/+$/, '') || '/';
   if (clean === '/customer/dashboard') return { page: 'customer', customerMode: 'dashboard' };
@@ -45,8 +52,9 @@ function resolveRouteFromPath(pathname: string): {
     return { page: 'owner', customerMode: 'browse' };
   }
   if (clean === '/about') return { page: 'about', customerMode: 'browse' };
-  if (clean === '/login' || clean === '/signup' || clean === '/auth') {
-    return { page: 'auth', customerMode: 'browse' };
+  if (clean === '/signup') return { page: 'auth', customerMode: 'browse', authMode: 'register' };
+  if (clean === '/login' || clean === '/auth') {
+    return { page: 'auth', customerMode: 'browse', authMode: 'login' };
   }
   return { page: 'landing', customerMode: 'browse' };
 }
@@ -78,7 +86,12 @@ export default function App() {
     initialRoute.current.customerMode
   );
   const [preferredAuthRole, setPreferredAuthRole] = useState<UserRole>('customer');
+  const [preferredAuthMode, setPreferredAuthMode] = useState<'login' | 'register'>(
+    initialRoute.current.authMode ?? 'login'
+  );
   const [postAuthPage, setPostAuthPage] = useState<AppPage | null>(null);
+  const [customerProfileRequestSeq, setCustomerProfileRequestSeq] = useState(0);
+  const [ownerProfileRequestSeq, setOwnerProfileRequestSeq] = useState(0);
 
   const navigateTo = useCallback(
     (page: AppPage, mode: 'browse' | 'dashboard' = 'browse', replace = false) => {
@@ -166,12 +179,10 @@ export default function App() {
         saveShopsToStorage(syncedShops);
       }
       setLoadingShops(false);
-      return () => {
-        active = false;
-      };
+    } else {
+      setLoadingShops(true);
     }
 
-    setLoadingShops(true);
     apiRequest<{ businesses: Business[] }>('/api/businesses')
       .then((res) => {
         if (!active) return;
@@ -179,7 +190,7 @@ export default function App() {
         saveShopsToStorage(res.businesses);
       })
       .catch(() => {
-        if (active) setShops([]);
+        if (active && stored === null) setShops([]);
       })
       .finally(() => {
         if (active) setLoadingShops(false);
@@ -225,22 +236,56 @@ export default function App() {
     }, 5500);
   }, []);
 
-  // Restore active persistent session on initial load (survives refreshes & server restarts)
-  useEffect(() => {
-    let active = true;
-    apiRequest<{ user: AuthUser; token: string }>('/api/auth/me')
-      .then((res) => {
-        if (!active) return;
-        setUser(res.user);
-        setToken(res.token);
-      })
-      .catch(() => {
-        // Not signed in or session expired — stay signed out quietly
+  const [sessionError, setSessionError] = useState<string | null>(null);
+  const [authLoading, setAuthLoading] = useState<boolean>(true);
+
+  const restoreSession = useCallback(async (isActiveRef?: { current: boolean }) => {
+    const storedToken = getStoredAuthToken();
+    setAuthLoading(true);
+    try {
+      const res = await apiRequest<{ user: AuthUser; token: string }>('/api/auth/me', {
+        token: storedToken,
       });
-    return () => {
-      active = false;
-    };
+      if (isActiveRef && !isActiveRef.current) return;
+      setSessionError(null);
+      setUser(res.user);
+      setToken(res.token);
+      if (res.token) {
+        saveStoredAuthToken(res.token);
+      }
+    } catch (err) {
+      if (isActiveRef && !isActiveRef.current) return;
+      const isUnauthorized = err instanceof ApiError && err.status === 401;
+      if (isUnauthorized) {
+        if (storedToken) {
+          clearStoredAuthToken();
+        }
+        setSessionError(null);
+        return;
+      }
+      // Keep the stored token intact on transient network/server errors and offer retry
+      if (storedToken) {
+        setSessionError(
+          err instanceof ApiError
+            ? err.message
+            : 'Unable to load your account information right now. Please retry.'
+        );
+      }
+    } finally {
+      if (!isActiveRef || isActiveRef.current) {
+        setAuthLoading(false);
+      }
+    }
   }, []);
+
+  // Restore active persistent session on initial load (cookie + Bearer token fallback for iframes)
+  useEffect(() => {
+    const activeRef = { current: true };
+    void restoreSession(activeRef);
+    return () => {
+      activeRef.current = false;
+    };
+  }, [restoreSession]);
 
   // Shop mutation handlers that immediately update BOTH React state and localStorage
   const handleShopCreated = useCallback(
@@ -250,7 +295,7 @@ export default function App() {
         saveShopsToStorage(next);
         return next;
       });
-      showToast(`"${newShop.name}" has been registered and saved.`);
+      showToast(`"${newShop.name}" is now live in the marketplace.`, 'Shop registered successfully!');
     },
     [showToast]
   );
@@ -499,14 +544,22 @@ export default function App() {
 
   function handleOpenAuthWithRole(role: UserRole, redirectTo?: AppPage) {
     setPreferredAuthRole(role);
+    setPreferredAuthMode('login');
     setPostAuthPage(redirectTo ?? (role === 'owner' ? 'owner' : 'customer'));
     navigateTo('auth');
   }
 
   function handleAuthSuccess(authenticatedUser: AuthUser, authToken: string) {
     latestKnownNotifIdRef.current = null;
+    setSessionError(null);
+    setCustomerProfileRequestSeq(0);
+    setOwnerProfileRequestSeq(0);
+    setAuthLoading(false);
     setUser(authenticatedUser);
     setToken(authToken);
+    if (authToken) {
+      saveStoredAuthToken(authToken);
+    }
 
     if (postAuthPage && postAuthPage !== 'auth') {
       if (postAuthPage === 'owner' && authenticatedUser.role === 'owner') {
@@ -535,9 +588,13 @@ export default function App() {
   }
 
   async function handleLogout() {
-    const activeToken = token;
+    const activeToken = token || getStoredAuthToken();
     setUser(null);
     setToken(null);
+    setSessionError(null);
+    setCustomerProfileRequestSeq(0);
+    setOwnerProfileRequestSeq(0);
+    clearStoredAuthToken();
     setFavoriteIds([]);
     setNotifications([]);
     setUnreadCount(0);
@@ -663,12 +720,51 @@ export default function App() {
           }
           navigateTo(page);
         }}
+        onOpenProfile={() => {
+          if (!user) {
+            navigateTo('auth');
+            return;
+          }
+          if (user.role === 'owner') {
+            setOwnerProfileRequestSeq((n) => n + 1);
+            navigateTo('owner', 'browse');
+          } else {
+            setCustomerProfileRequestSeq((n) => n + 1);
+            navigateTo('customer', 'dashboard');
+          }
+        }}
         onLogout={handleLogout}
         onMarkNotificationRead={handleMarkNotificationRead}
         onMarkAllNotificationsRead={handleMarkAllNotificationsRead}
       />
 
       <div className="flex-1">
+        {sessionError && !user && (
+          <div
+            role="alert"
+            className="max-w-6xl mx-auto px-4 sm:px-6 pt-4"
+          >
+            <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-3 text-sm text-amber-900 bg-amber-50 border border-amber-200 rounded-xl">
+              <span>{sessionError}</span>
+              <div className="flex items-center gap-2 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => void restoreSession()}
+                  className="px-3 py-1 text-xs font-semibold text-white bg-blue-700 hover:bg-blue-800 rounded-lg transition-colors"
+                >
+                  Retry
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setSessionError(null)}
+                  className="px-2 py-1 text-xs font-medium text-amber-800 hover:text-amber-950"
+                >
+                  Dismiss
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
         {currentPage === 'landing' && (
           <LandingPage
             shops={shops}
@@ -699,69 +795,97 @@ export default function App() {
           <AboutUsPage onNavigate={(page) => navigateTo(page)} />
         )}
 
-        {currentPage === 'customer' && (
-          <CustomerPortal
-            user={user}
-            token={token}
-            shops={shops}
-            loadingShops={loadingShops}
-            nowTick={nowTick}
-            liveBookingEvent={liveBookingEvent}
-            favoriteIds={favoriteIds}
-            onToggleFavorite={handleToggleFavorite}
-            onReviewUpdated={handleShopReviewUpdated}
-            initialSearch={customerInitialSearch}
-            initialCategory={customerInitialCategory}
-            initialShopId={customerInitialShopId}
-            initialMode={customerMode}
-            onModeChange={(mode) => {
-              setCustomerMode(mode);
-              if (typeof window !== 'undefined') {
-                const target = buildPathForRoute('customer', mode);
-                if (window.location.pathname !== target) {
-                  window.history.pushState({}, '', target);
+        {currentPage === 'customer' &&
+          (authLoading && customerMode === 'dashboard' && !user ? (
+            <main className="max-w-6xl mx-auto px-4 sm:px-6 py-20 flex flex-col items-center justify-center gap-3 text-slate-600">
+              <div className="w-8 h-8 rounded-full border-2 border-slate-200 border-t-blue-700 animate-spin" aria-hidden="true" />
+              <p className="text-sm font-medium">Loading your account...</p>
+            </main>
+          ) : (
+            <CustomerPortal
+              user={user}
+              token={token}
+              shops={shops}
+              loadingShops={loadingShops}
+              nowTick={nowTick}
+              liveBookingEvent={liveBookingEvent}
+              favoriteIds={favoriteIds}
+              onToggleFavorite={handleToggleFavorite}
+              onReviewUpdated={handleShopReviewUpdated}
+              initialSearch={customerInitialSearch}
+              initialCategory={customerInitialCategory}
+              initialShopId={customerInitialShopId}
+              initialMode={customerMode}
+              initialSection={customerProfileRequestSeq > 0 ? 'profile' : 'overview'}
+              sectionRequestSeq={customerProfileRequestSeq}
+              onModeChange={(mode) => {
+                setCustomerMode(mode);
+                if (typeof window !== 'undefined') {
+                  const target = buildPathForRoute('customer', mode);
+                  if (window.location.pathname !== target) {
+                    window.history.pushState({}, '', target);
+                  }
                 }
-              }
-            }}
-            onClearInitialShopId={() => setCustomerInitialShopId(null)}
-            onRequireCustomerAuth={() => handleOpenAuthWithRole('customer', 'customer')}
-            onProfileUpdated={(updatedUser) => {
-              setUser(updatedUser);
-              showToast('Profile details updated.', 'Profile Saved');
-            }}
-            onLogout={handleLogout}
-            onBookingSubmitted={handleBookingSubmitted}
-          />
-        )}
+              }}
+              onClearInitialShopId={() => setCustomerInitialShopId(null)}
+              onRequireCustomerAuth={() => handleOpenAuthWithRole('customer', 'customer')}
+              onProfileUpdated={(updatedUser) => {
+                setUser(updatedUser);
+                showToast('Profile updated successfully.', 'Profile Saved');
+              }}
+              onLogout={handleLogout}
+              onBookingSubmitted={handleBookingSubmitted}
+            />
+          ))}
 
-        {currentPage === 'owner' && (
-          <OwnerPortal
-            user={user}
-            token={token}
-            allShops={shops}
-            nowTick={nowTick}
-            liveBookingEvent={liveBookingEvent}
-            notifications={notifications}
-            unreadCount={unreadCount}
-            updatingBookingId={updatingBookingId}
-            onMarkNotificationRead={handleMarkNotificationRead}
-            onMarkAllNotificationsRead={handleMarkAllNotificationsRead}
-            onUpdateBookingStatus={handleOwnerUpdateBookingStatus}
-            onShopCreated={handleShopCreated}
-            onShopUpdated={handleShopUpdated}
-            onShopDeleted={handleShopDeleted}
-            onUserUpdated={(updatedUser) => {
-              setUser(updatedUser);
-              showToast('Profile updated successfully.', 'Profile Saved');
-            }}
-            onRequireOwnerAuth={() => handleOpenAuthWithRole('owner', 'owner')}
-            onStatusUpdated={handleOwnerStatusUpdated}
-          />
-        )}
+        {currentPage === 'owner' &&
+          (authLoading && !user ? (
+            <main className="max-w-6xl mx-auto px-4 sm:px-6 py-20 flex flex-col items-center justify-center gap-3 text-slate-600">
+              <div className="w-8 h-8 rounded-full border-2 border-slate-200 border-t-blue-700 animate-spin" aria-hidden="true" />
+              <p className="text-sm font-medium">Loading your account...</p>
+            </main>
+          ) : (
+            <OwnerPortal
+              user={user}
+              token={token}
+              allShops={shops}
+              nowTick={nowTick}
+              liveBookingEvent={liveBookingEvent}
+              notifications={notifications}
+              unreadCount={unreadCount}
+              updatingBookingId={updatingBookingId}
+              onMarkNotificationRead={handleMarkNotificationRead}
+              onMarkAllNotificationsRead={handleMarkAllNotificationsRead}
+              onUpdateBookingStatus={handleOwnerUpdateBookingStatus}
+              onShopCreated={handleShopCreated}
+              onShopUpdated={handleShopUpdated}
+              onShopDeleted={handleShopDeleted}
+              onUserUpdated={(updatedUser) => {
+                setUser(updatedUser);
+                setShops((prev) =>
+                  prev.map((shop) =>
+                    String(shop.owner_id) === String(updatedUser.id)
+                      ? {
+                          ...shop,
+                          owner_name: updatedUser.name,
+                          owner_profile_image: updatedUser.profile_image || shop.owner_profile_image,
+                        }
+                      : shop
+                  )
+                );
+                showToast('Profile updated successfully.', 'Profile Saved');
+              }}
+              initialTab={ownerProfileRequestSeq > 0 ? 'profile' : 'dashboard'}
+              tabRequestSeq={ownerProfileRequestSeq}
+              onRequireOwnerAuth={() => handleOpenAuthWithRole('owner', 'owner')}
+              onStatusUpdated={handleOwnerStatusUpdated}
+            />
+          ))}
 
         {currentPage === 'auth' && (
           <AuthPage
             initialRole={preferredAuthRole}
+            initialMode={preferredAuthMode}
             onAuthSuccess={handleAuthSuccess}
             onCancel={() => navigateTo('landing')}
           />

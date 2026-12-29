@@ -1,15 +1,14 @@
-import { useCallback, useEffect, useState, type ChangeEvent, type FormEvent } from 'react';
-import { Clock, ImagePlus, Pencil, Plus, Star, Trash2, UserCircle2 } from 'lucide-react';
-import { apiRequest } from '../utils/api';
-import { pickFallbackOwnerAvatar, pickFallbackShopImage } from '../data/mediaCatalog';
+import { useCallback, useEffect, useRef, useState, type ChangeEvent, type FormEvent } from 'react';
+import { Clock, ImagePlus, Loader2, Pencil, Plus, Star, Trash2 } from 'lucide-react';
+import { ApiError, apiRequest, apiRequestWithProgress } from '../utils/api';
+import { pickFallbackShopImage } from '../data/mediaCatalog';
 import {
   loadBookingsFromStorage,
   mergeBookings,
   updateBookingStatusInStorage,
 } from '../utils/bookingStorage';
 import {
-  compressImageToDataUrl,
-  createShopId,
+  compressImageToFile,
   getShopById,
   idsMatch,
 } from '../utils/shopStorage';
@@ -22,6 +21,7 @@ import {
 } from '../utils/timeIst';
 import {
   BUSINESS_CATEGORIES,
+  resolveUserAvatar,
   type AuthUser,
   type Booking,
   type BookingStatus,
@@ -36,6 +36,7 @@ import { OwnerAvatar } from './OwnerAvatar';
 import { OwnerProfileSettings } from './OwnerProfileSettings';
 import { OwnerRequestNotifications } from './OwnerRequestNotifications';
 import { ShopImage } from './ShopImage';
+import { UserAvatar } from './UserAvatar';
 
 interface OwnerPortalProps {
   user: AuthUser | null;
@@ -53,6 +54,8 @@ interface OwnerPortalProps {
   onShopUpdated: (shop: Business) => void;
   onShopDeleted: (shopId: ShopId) => void;
   onUserUpdated?: (user: AuthUser) => void;
+  initialTab?: 'dashboard' | 'profile';
+  tabRequestSeq?: number;
   onRequireOwnerAuth: () => void;
   onStatusUpdated?: (
     status: BookingStatus,
@@ -79,6 +82,15 @@ function buildUniformWeeklyHours(open: string, close: string): WeeklyHours {
   return result;
 }
 
+const MAX_SHOP_IMAGE_BYTES = 2 * 1024 * 1024;
+const ALLOWED_SHOP_IMAGE_TYPES = ['image/jpeg', 'image/png', 'image/webp'];
+
+function formatFileSize(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${Math.round(bytes / 1024)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+}
+
 const INITIAL_FORM_STATE: BusinessFormState = {
   name: '',
   category: BUSINESS_CATEGORIES[0],
@@ -91,7 +103,7 @@ const INITIAL_FORM_STATE: BusinessFormState = {
 
 /**
  * Business Owner Portal:
- * - Register/Add Shop and Edit Shop forms with Multer Shop Picture & Owner Profile Picture uploads + live previews
+ * - Register/Add Shop and Edit Shop forms with Shop Picture upload + live preview (owner avatar comes from My Profile)
  * - Update operating hours (open_time / close_time) anytime with live IST Open/Closed calculation
  * - Delete listings and accept/complete incoming customer booking requests
  */
@@ -111,11 +123,19 @@ export function OwnerPortal({
   onShopUpdated,
   onShopDeleted,
   onUserUpdated,
+  initialTab = 'dashboard',
+  tabRequestSeq = 0,
   onRequireOwnerAuth,
   onStatusUpdated,
 }: OwnerPortalProps) {
-  const [activeTab, setActiveTab] = useState<'dashboard' | 'profile'>('dashboard');
+  const [activeTab, setActiveTab] = useState<'dashboard' | 'profile'>(initialTab);
   const [bookings, setBookings] = useState<Booking[]>([]);
+
+  useEffect(() => {
+    if (tabRequestSeq > 0) {
+      setActiveTab(initialTab);
+    }
+  }, [initialTab, tabRequestSeq]);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -127,19 +147,27 @@ export function OwnerPortal({
     buildUniformWeeklyHours(INITIAL_FORM_STATE.open_time, INITIAL_FORM_STATE.close_time)
   );
 
-  // Image upload & preview states
+  // Shop image upload & preview state (owner profile photo always comes from the owner's account)
   const [shopImageFile, setShopImageFile] = useState<File | null>(null);
+  const [shopImageInfo, setShopImageInfo] = useState<string | null>(null);
+  const [shopImageError, setShopImageError] = useState<string | null>(null);
+  const [optimizingImage, setOptimizingImage] = useState(false);
   const [shopImagePreview, setShopImagePreview] = useState<string>(() =>
     pickFallbackShopImage(INITIAL_FORM_STATE.category, allShops.map((s) => s.shop_image))
   );
-  const [ownerAvatarFile, setOwnerAvatarFile] = useState<File | null>(null);
-  const [ownerAvatarPreview, setOwnerAvatarPreview] = useState<string>(() =>
-    pickFallbackOwnerAvatar(allShops.map((s) => s.owner_profile_image), allShops.length)
-  );
 
   const [saving, setSaving] = useState(false);
+  const [saveStatusText, setSaveStatusText] = useState<string | null>(null);
+  const [uploadProgress, setUploadProgress] = useState<number | null>(null);
+  const submittingRef = useRef(false);
+  const formRequestIdRef = useRef<string>('');
+  const pendingCompressionRef = useRef<Promise<File | null> | null>(null);
   const [confirmDeleteId, setConfirmDeleteId] = useState<ShopId | null>(null);
   const [updatingBookingId, setUpdatingBookingId] = useState<ShopId | null>(null);
+  const [requestStatusFilter, setRequestStatusFilter] = useState<
+    'All' | 'Pending' | 'Accepted' | 'Rejected' | 'Completed'
+  >('All');
+  const [selectedRequestShopId, setSelectedRequestShopId] = useState<string>('All');
 
   const isOwnerAuthenticated = Boolean(user && user.role === 'owner' && token);
 
@@ -154,12 +182,6 @@ export function OwnerPortal({
       if (shopImagePreview.startsWith('blob:')) URL.revokeObjectURL(shopImagePreview);
     };
   }, [shopImagePreview]);
-
-  useEffect(() => {
-    return () => {
-      if (ownerAvatarPreview.startsWith('blob:')) URL.revokeObjectURL(ownerAvatarPreview);
-    };
-  }, [ownerAvatarPreview]);
 
   const loadOwnerBookings = useCallback(async () => {
     if (!user || user.role !== 'owner' || !token) return;
@@ -206,7 +228,11 @@ export function OwnerPortal({
         .filter((biz) => String(biz.owner_id) === String(user.id))
         .map((biz) => String(biz.id))
     );
-    if (!ownedShopIds.has(String(incoming.business_id))) return;
+    const belongsToOwner =
+      ownedShopIds.has(String(incoming.business_id)) ||
+      (incoming.business_owner_id !== undefined &&
+        String(incoming.business_owner_id) === String(user.id));
+    if (!belongsToOwner) return;
 
     setBookings((prev) => mergeBookings([incoming], prev));
     updateBookingStatusInStorage(incoming.id, incoming.status);
@@ -220,13 +246,19 @@ export function OwnerPortal({
       buildUniformWeeklyHours(INITIAL_FORM_STATE.open_time, INITIAL_FORM_STATE.close_time)
     );
     setShopImageFile(null);
+    setShopImageInfo(null);
+    setShopImageError(null);
+    setOptimizingImage(false);
+    pendingCompressionRef.current = null;
+    formRequestIdRef.current =
+      typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+        ? crypto.randomUUID()
+        : `${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
     setShopImagePreview(
       pickFallbackShopImage(INITIAL_FORM_STATE.category, allShops.map((s) => s.shop_image))
     );
-    setOwnerAvatarFile(null);
-    setOwnerAvatarPreview(
-      pickFallbackOwnerAvatar(allShops.map((s) => s.owner_profile_image), allShops.length)
-    );
+    setSaveStatusText(null);
+    setUploadProgress(null);
     setShowForm(true);
     setError(null);
   }
@@ -255,14 +287,16 @@ export function OwnerPortal({
     }
     setWeeklyHoursState(baseWeekly);
     setShopImageFile(null);
+    setShopImageInfo(null);
+    setShopImageError(null);
+    setOptimizingImage(false);
+    pendingCompressionRef.current = null;
+    formRequestIdRef.current = '';
     setShopImagePreview(
       business.shop_image || pickFallbackShopImage(business.category, allShops.map((s) => s.shop_image))
     );
-    setOwnerAvatarFile(null);
-    setOwnerAvatarPreview(
-      business.owner_profile_image ||
-        pickFallbackOwnerAvatar(allShops.map((s) => s.owner_profile_image), allShops.length)
-    );
+    setSaveStatusText(null);
+    setUploadProgress(null);
     setShowForm(true);
     setError(null);
   }
@@ -285,160 +319,196 @@ export function OwnerPortal({
   function handleShopImageChange(event: ChangeEvent<HTMLInputElement>) {
     const file = event.target.files?.[0] ?? null;
     if (!file) return;
-    setShopImageFile(file);
-    setShopImagePreview(URL.createObjectURL(file));
-  }
+    setShopImageError(null);
 
-  function handleOwnerAvatarChange(event: ChangeEvent<HTMLInputElement>) {
-    const file = event.target.files?.[0] ?? null;
-    if (!file) return;
-    setOwnerAvatarFile(file);
-    setOwnerAvatarPreview(URL.createObjectURL(file));
+    if (!ALLOWED_SHOP_IMAGE_TYPES.includes(file.type)) {
+      setShopImageError('Please select a JPG, PNG, or WebP image file.');
+      event.target.value = '';
+      return;
+    }
+
+    // Immediate local preview without blocking the UI
+    setShopImagePreview(URL.createObjectURL(file));
+    setShopImageFile(file);
+    setOptimizingImage(true);
+    setShopImageInfo(`Optimizing ${formatFileSize(file.size)}...`);
+
+    // Compress & resize right away in the background so submitting is near-instant
+    const compressionTask = compressImageToFile(file, {
+      maxWidth: 1024,
+      maxHeight: 1024,
+      quality: 0.8,
+      maxBytes: MAX_SHOP_IMAGE_BYTES,
+    })
+      .then((optimized) => {
+        if (optimized.size > MAX_SHOP_IMAGE_BYTES) {
+          setShopImageFile(null);
+          setShopImageInfo(null);
+          setShopImageError(
+            `Image is too large (${formatFileSize(optimized.size)}). Maximum allowed size is 2 MB.`
+          );
+          return null;
+        }
+        setShopImageFile(optimized);
+        if (optimized.size < file.size) {
+          setShopImageInfo(
+            `${optimized.name} (${formatFileSize(file.size)} → ${formatFileSize(optimized.size)})`
+          );
+        } else {
+          setShopImageInfo(`${optimized.name} (${formatFileSize(optimized.size)})`);
+        }
+        return optimized;
+      })
+      .catch(() => {
+        if (file.size > MAX_SHOP_IMAGE_BYTES) {
+          setShopImageFile(null);
+          setShopImageInfo(null);
+          setShopImageError(
+            `Image is too large (${formatFileSize(file.size)}). Maximum allowed size is 2 MB.`
+          );
+          return null;
+        }
+        setShopImageInfo(`${file.name} (${formatFileSize(file.size)})`);
+        return file;
+      })
+      .finally(() => {
+        setOptimizingImage(false);
+        pendingCompressionRef.current = null;
+      });
+
+    pendingCompressionRef.current = compressionTask;
   }
 
   async function handleFormSubmit(event: FormEvent) {
     event.preventDefault();
-    if (!token || !user) return;
+    // Synchronous ref lock stops rapid double-clicks before React flushes state
+    if (!token || !user || submittingRef.current) return;
+    submittingRef.current = true;
 
     setSaving(true);
     setError(null);
+    setSaveStatusText('Saving your shop details...');
+    setUploadProgress(shopImageFile ? 0 : null);
 
     try {
-      // Compress uploaded images to compact Base64 data URLs for safe localStorage persistence
-      const [compressedShopImage, compressedOwnerAvatar] = await Promise.all([
-        shopImageFile ? compressImageToDataUrl(shopImageFile, 640, 0.72) : Promise.resolve(null),
-        ownerAvatarFile ? compressImageToDataUrl(ownerAvatarFile, 240, 0.75) : Promise.resolve(null),
-      ]);
+      // Wait for background image optimization only if the user clicked Submit while still compressing
+      let fileToUpload = shopImageFile;
+      if (pendingCompressionRef.current) {
+        setSaveStatusText('Optimizing shop photo...');
+        fileToUpload = await pendingCompressionRef.current;
+      }
+
+      if (shopImageError) {
+        throw new Error(shopImageError);
+      }
+      if (fileToUpload && fileToUpload.size > MAX_SHOP_IMAGE_BYTES) {
+        throw new Error('Shop photo must be 2 MB or smaller.');
+      }
+
+      const accountOwnerAvatar = resolveUserAvatar(user);
+      const nextWeeklyHoursPayload = useCustomWeeklyHours ? weeklyHoursState : null;
 
       const formData = new FormData();
-      formData.append('name', formState.name);
-      formData.append('category', formState.category);
-      formData.append('area', formState.area);
-      formData.append('phone', formState.phone);
-      formData.append('description', formState.description);
-      formData.append('open_time', formState.open_time);
-      formData.append('close_time', formState.close_time);
-      const nextWeeklyHoursPayload = useCustomWeeklyHours ? weeklyHoursState : null;
+      formData.append('name', formState.name.trim());
+      formData.append('category', formState.category.trim());
+      formData.append('area', formState.area.trim());
+      formData.append('phone', formState.phone.trim());
+      formData.append('description', formState.description.trim());
+      formData.append('open_time', formState.open_time.trim());
+      formData.append('close_time', formState.close_time.trim());
       formData.append(
         'weekly_hours',
         nextWeeklyHoursPayload ? JSON.stringify(nextWeeklyHoursPayload) : ''
       );
 
-      if (shopImageFile) {
-        formData.append('shop_image', shopImageFile);
+      if (editingBusinessId === null && formRequestIdRef.current) {
+        formData.append('client_request_id', formRequestIdRef.current);
       }
-      if (ownerAvatarFile) {
-        formData.append('owner_profile_image', ownerAvatarFile);
+
+      if (fileToUpload) {
+        formData.append('shop_image', fileToUpload);
+        setSaveStatusText('Uploading shop photo (0%)...');
+      } else {
+        setSaveStatusText('Saving your shop details...');
       }
+
+      const onProgress = fileToUpload
+        ? (percent: number) => {
+            setUploadProgress(percent);
+            setSaveStatusText(
+              percent < 100
+                ? `Uploading shop photo (${percent}%)...`
+                : 'Saving your shop details...'
+            );
+          }
+        : undefined;
 
       if (editingBusinessId !== null) {
-        const existingLocal = getShopById(editingBusinessId, allShops);
-        let savedShop: Business;
-
-        try {
-          const res = await apiRequest<{ business: Business }>(
-            `/api/businesses/${encodeURIComponent(String(editingBusinessId))}`,
-            {
-              method: 'PUT',
-              token,
-              body: formData,
-            }
-          );
-          savedShop = {
-            ...res.business,
-            shop_image:
-              compressedShopImage ??
-              res.business.shop_image ??
-              pickFallbackShopImage(formState.category, allShops.map((s) => s.shop_image)),
-            owner_profile_image:
-              compressedOwnerAvatar ??
-              res.business.owner_profile_image ??
-              pickFallbackOwnerAvatar(allShops.map((s) => s.owner_profile_image), allShops.length),
-          };
-        } catch (apiErr) {
-          // If backend DB reset and lost a locally saved shop, still persist edits in localStorage
-          if (existingLocal) {
-            savedShop = {
-              ...existingLocal,
-              name: formState.name.trim(),
-              category: formState.category.trim(),
-              area: formState.area.trim(),
-              phone: formState.phone.trim(),
-              description: formState.description.trim(),
-              open_time: formState.open_time.trim(),
-              close_time: formState.close_time.trim(),
-              weekly_hours: nextWeeklyHoursPayload,
-              shop_image:
-                compressedShopImage ??
-                existingLocal.shop_image ??
-                pickFallbackShopImage(formState.category, allShops.map((s) => s.shop_image)),
-              owner_profile_image:
-                compressedOwnerAvatar ??
-                existingLocal.owner_profile_image ??
-                pickFallbackOwnerAvatar(allShops.map((s) => s.owner_profile_image), allShops.length),
-            };
-          } else {
-            throw apiErr;
+        const res = await apiRequestWithProgress<{ business: Business }>(
+          `/api/businesses/${encodeURIComponent(String(editingBusinessId))}`,
+          {
+            method: 'PUT',
+            token,
+            body: formData,
+            timeoutMs: 30000,
+            onUploadProgress: onProgress,
           }
-        }
-
+        );
+        const existingLocal = getShopById(editingBusinessId, allShops);
+        const savedShop: Business = {
+          ...res.business,
+          shop_image:
+            res.business.shop_image ||
+            existingLocal?.shop_image ||
+            pickFallbackShopImage(formState.category, allShops.map((s) => s.shop_image)),
+          owner_profile_image:
+            res.business.owner_profile_image || accountOwnerAvatar,
+        };
         onShopUpdated(savedShop);
       } else {
-        const dynamicShopFallback = pickFallbackShopImage(
-          formState.category,
-          allShops.map((s) => s.shop_image)
-        );
-        const dynamicOwnerFallback = pickFallbackOwnerAvatar(
-          allShops.map((s) => s.owner_profile_image),
-          allShops.length
-        );
-        let createdShop: Business;
-
-        try {
-          const res = await apiRequest<{ business: Business }>('/api/businesses', {
+        const res = await apiRequestWithProgress<{ business: Business; deduplicated?: boolean }>(
+          '/api/businesses',
+          {
             method: 'POST',
             token,
             body: formData,
-          });
-          createdShop = {
-            ...res.business,
-            shop_image: compressedShopImage ?? res.business.shop_image ?? dynamicShopFallback,
-            owner_profile_image:
-              compressedOwnerAvatar ?? res.business.owner_profile_image ?? dynamicOwnerFallback,
-          };
-        } catch {
-          // Persist newly registered shop locally in localStorage with a unique string ID even if backend is unavailable
-          createdShop = {
-            id: createShopId(),
-            owner_id: user.id,
-            owner_name: user.name,
-            name: formState.name.trim(),
-            category: formState.category.trim(),
-            area: formState.area.trim(),
-            phone: formState.phone.trim(),
-            description: formState.description.trim(),
-            open_time: formState.open_time.trim(),
-            close_time: formState.close_time.trim(),
-            weekly_hours: nextWeeklyHoursPayload,
-            shop_image: compressedShopImage ?? dynamicShopFallback,
-            owner_profile_image: compressedOwnerAvatar ?? dynamicOwnerFallback,
-            average_rating: null,
-            review_count: 0,
-            created_at: new Date().toISOString(),
-          };
-        }
-
+            timeoutMs: 30000,
+            onUploadProgress: onProgress,
+          }
+        );
+        const createdShop: Business = {
+          ...res.business,
+          shop_image:
+            res.business.shop_image ||
+            pickFallbackShopImage(formState.category, allShops.map((s) => s.shop_image)),
+          owner_profile_image: res.business.owner_profile_image || accountOwnerAvatar,
+        };
         onShopCreated(createdShop);
       }
 
+      setSaveStatusText('Shop registered successfully!');
       setShowForm(false);
       setEditingBusinessId(null);
       setFormState(INITIAL_FORM_STATE);
       setShopImageFile(null);
-      setOwnerAvatarFile(null);
+      setShopImageInfo(null);
+      setShopImageError(null);
+      formRequestIdRef.current = '';
+      setUploadProgress(null);
+      setSaveStatusText(null);
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to save business details.');
+      // Preserve every form field so the owner never loses shop details on error/timeout
+      const message =
+        err instanceof ApiError
+          ? err.message
+          : err instanceof Error
+            ? err.message
+            : 'Failed to save shop details. Please try again.';
+      setError(message);
+      setSaveStatusText(null);
+      setUploadProgress(null);
     } finally {
+      submittingRef.current = false;
       setSaving(false);
     }
   }
@@ -530,23 +600,26 @@ export function OwnerPortal({
   const pendingCount = bookings.filter((bk) => bk.status === 'Pending').length;
   const completedCount = bookings.filter((bk) => bk.status === 'Completed').length;
 
+  const ownerDisplayName =
+    user?.name?.trim() && !user.name.trim().includes('@')
+      ? user.name.trim()
+      : 'Business Owner';
+
   return (
     <main className="max-w-6xl mx-auto px-4 sm:px-6 py-8 sm:py-10 space-y-8">
-      {/* Header with Live Owner Profile Picture */}
+      {/* Header with Live Owner Profile Picture & Registered Name */}
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 border-b border-slate-200 pb-6">
         <div className="flex items-center gap-4 min-w-0">
-          <OwnerAvatar
-            src={user?.profile_image || businesses[0]?.owner_profile_image}
-            name={user?.name || 'Business Owner'}
-            sizeClass="w-12 h-12 shrink-0"
+          <UserAvatar
+            user={user}
+            sizeClass="w-12 h-12 sm:w-14 sm:h-14 border-2 border-slate-200 shadow-sm"
           />
           <div className="space-y-0.5 min-w-0">
             <h1 className="text-2xl sm:text-3xl font-bold tracking-tight text-slate-900 truncate">
-              Business Owner Dashboard
+              {ownerDisplayName}
             </h1>
             <p className="text-sm text-slate-600 truncate">
-              Welcome back, <span className="font-semibold text-slate-800">{user?.name}</span> ·
-              Manage shops, profile photo, hours, and requests.
+              Manage your shops, profile photo, hours, and customer requests.
             </p>
           </div>
         </div>
@@ -578,7 +651,7 @@ export function OwnerPortal({
                   : 'text-slate-600 hover:text-slate-900'
               }`}
             >
-              Profile &amp; Business Settings
+              My Profile
             </button>
           </div>
 
@@ -663,83 +736,50 @@ export function OwnerPortal({
           </div>
 
           <form onSubmit={handleFormSubmit} className="space-y-6">
-            {/* Image Uploads Row: Shop Picture + Owner Profile Picture with Live Preview */}
-            <div className="grid grid-cols-1 md:grid-cols-2 gap-6 p-4 bg-slate-50 border border-slate-200 rounded-xl">
-              {/* Shop Picture Upload */}
-              <div className="space-y-2.5">
-                <label
-                  htmlFor="shop-image-input"
-                  className="block text-sm font-semibold text-slate-800"
-                >
-                  Shop Picture (Card Banner)
-                </label>
-                <div className="flex items-center gap-4">
-                  <div className="w-28 h-20 rounded-lg overflow-hidden border border-slate-200 bg-white shrink-0">
-                    <img
-                      src={shopImagePreview}
-                      alt="Shop preview"
-                      referrerPolicy="no-referrer"
-                      className="w-full h-full object-cover"
-                    />
-                  </div>
-                  <div className="space-y-1.5">
-                    <label
-                      htmlFor="shop-image-input"
-                      className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-slate-700 bg-white hover:bg-slate-100 border border-slate-300 rounded-lg cursor-pointer transition-colors"
-                    >
-                      <ImagePlus className="w-3.5 h-3.5" aria-hidden="true" />
-                      <span>{shopImageFile ? 'Change Shop Photo' : 'Upload Shop Photo'}</span>
-                    </label>
-                    <input
-                      id="shop-image-input"
-                      type="file"
-                      accept="image/*"
-                      onChange={handleShopImageChange}
-                      className="sr-only"
-                    />
-                    <p className="text-xs text-slate-500">
-                      {shopImageFile ? shopImageFile.name : 'JPG, PNG, or WebP (max 5 MB)'}
-                    </p>
-                  </div>
+            {/* Shop Picture Upload with Live Preview (Owner profile photo is pulled automatically from My Profile) */}
+            <div className="p-4 bg-slate-50 border border-slate-200 rounded-xl space-y-2.5">
+              <label
+                htmlFor="shop-image-input"
+                className="block text-sm font-semibold text-slate-800"
+              >
+                Shop Picture (Card Banner)
+              </label>
+              <div className="flex flex-wrap items-center gap-4">
+                <div className="w-28 h-20 rounded-lg overflow-hidden border border-slate-200 bg-white shrink-0">
+                  <img
+                    src={shopImagePreview}
+                    alt="Shop preview"
+                    referrerPolicy="no-referrer"
+                    className="w-full h-full object-cover"
+                  />
                 </div>
-              </div>
-
-              {/* Owner Profile Picture Upload */}
-              <div className="space-y-2.5">
-                <label
-                  htmlFor="owner-avatar-input"
-                  className="block text-sm font-semibold text-slate-800"
-                >
-                  Owner Profile Picture
-                </label>
-                <div className="flex items-center gap-4">
-                  <div className="w-20 h-20 rounded-full overflow-hidden border border-slate-200 bg-white shrink-0">
-                    <img
-                      src={ownerAvatarPreview}
-                      alt="Owner avatar preview"
-                      referrerPolicy="no-referrer"
-                      className="w-full h-full object-cover object-top"
-                    />
-                  </div>
-                  <div className="space-y-1.5">
-                    <label
-                      htmlFor="owner-avatar-input"
-                      className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-slate-700 bg-white hover:bg-slate-100 border border-slate-300 rounded-lg cursor-pointer transition-colors"
-                    >
-                      <UserCircle2 className="w-3.5 h-3.5" aria-hidden="true" />
-                      <span>{ownerAvatarFile ? 'Change Profile Photo' : 'Upload Profile Photo'}</span>
-                    </label>
-                    <input
-                      id="owner-avatar-input"
-                      type="file"
-                      accept="image/*"
-                      onChange={handleOwnerAvatarChange}
-                      className="sr-only"
-                    />
-                    <p className="text-xs text-slate-500">
-                      {ownerAvatarFile ? ownerAvatarFile.name : 'Optional circular owner avatar'}
+                <div className="space-y-1.5 min-w-0 flex-1">
+                  <label
+                    htmlFor="shop-image-input"
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-slate-700 bg-white hover:bg-slate-100 border border-slate-300 rounded-lg cursor-pointer transition-colors"
+                  >
+                    <ImagePlus className="w-3.5 h-3.5" aria-hidden="true" />
+                    <span>{shopImageFile ? 'Change Shop Photo' : 'Upload Shop Photo'}</span>
+                  </label>
+                  <input
+                    id="shop-image-input"
+                    type="file"
+                    accept=".jpg,.jpeg,.png,.webp,image/jpeg,image/png,image/webp"
+                    onChange={handleShopImageChange}
+                    disabled={saving}
+                    className="sr-only"
+                  />
+                  <p className="text-xs text-slate-500">
+                    {shopImageInfo || 'JPG, PNG, or WebP (max 2 MB · auto-optimized)'}
+                  </p>
+                  {shopImageError && (
+                    <p role="alert" className="text-xs font-medium text-red-700">
+                      {shopImageError}
                     </p>
-                  </div>
+                  )}
+                  <p className="text-xs text-slate-500">
+                    Your personal profile photo is automatically linked from your account. Change it anytime in My Profile.
+                  </p>
                 </div>
               </div>
             </div>
@@ -952,27 +992,57 @@ export function OwnerPortal({
               />
             </div>
 
+            {(saving || saveStatusText) && (
+              <div className="space-y-2 p-3.5 bg-blue-50 border border-blue-200 rounded-lg">
+                <div className="flex items-center justify-between gap-2 text-xs font-semibold text-blue-900">
+                  <span className="inline-flex items-center gap-2">
+                    <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" aria-hidden="true" />
+                    <span>{saveStatusText || 'Saving your shop details...'}</span>
+                  </span>
+                  {uploadProgress !== null && (
+                    <span className="tabular-nums">{uploadProgress}%</span>
+                  )}
+                </div>
+                {uploadProgress !== null && (
+                  <div className="w-full h-1.5 bg-blue-100 rounded-full overflow-hidden">
+                    <div
+                      className="h-full bg-blue-700 transition-all duration-150"
+                      style={{ width: `${uploadProgress}%` }}
+                    />
+                  </div>
+                )}
+              </div>
+            )}
+
             <div className="flex items-center justify-end gap-3 pt-2">
               <button
                 type="button"
+                disabled={saving}
                 onClick={() => {
                   setShowForm(false);
                   setEditingBusinessId(null);
+                  setSaveStatusText(null);
+                  setUploadProgress(null);
                 }}
-                className="px-4 py-2 text-sm font-medium text-slate-700 hover:bg-slate-100 rounded-lg transition-colors"
+                className="px-4 py-2 text-sm font-medium text-slate-700 hover:bg-slate-100 disabled:opacity-50 rounded-lg transition-colors"
               >
                 Cancel
               </button>
               <button
                 type="submit"
-                disabled={saving}
-                className="px-5 py-2 text-sm font-semibold text-white bg-blue-700 hover:bg-blue-800 disabled:opacity-60 rounded-lg transition-colors"
+                disabled={saving || optimizingImage}
+                className="inline-flex items-center justify-center gap-2 px-5 py-2 text-sm font-semibold text-white bg-blue-700 hover:bg-blue-800 disabled:opacity-60 disabled:cursor-not-allowed rounded-lg transition-colors"
               >
-                {saving
-                  ? 'Saving...'
-                  : editingBusinessId !== null
-                    ? 'Save Changes & Hours'
-                    : 'Publish Shop'}
+                {saving && <Loader2 className="w-4 h-4 animate-spin" aria-hidden="true" />}
+                <span>
+                  {saving
+                    ? 'Saving your shop details...'
+                    : optimizingImage
+                      ? 'Optimizing photo...'
+                      : editingBusinessId !== null
+                        ? 'Save Changes & Hours'
+                        : 'Publish Shop'}
+                </span>
               </button>
             </div>
           </form>
@@ -1127,107 +1197,245 @@ export function OwnerPortal({
         )}
       </section>
 
-      {/* Customer Requests & Unified Notifications Section */}
-      {notifications && onMarkNotificationRead && onMarkAllNotificationsRead ? (
+      {/* Authoritative Customer Service Requests (all real bookings for this owner's businesses) */}
+      <section className="bg-white border border-slate-200 rounded-xl shadow-sm overflow-hidden">
+        <div className="px-5 py-4 border-b border-slate-200 flex flex-wrap items-center justify-between gap-3 bg-slate-50/70">
+          <div className="space-y-0.5">
+            <div className="flex flex-wrap items-center gap-2.5">
+              <h2 className="text-base sm:text-lg font-bold text-slate-900">
+                Customer Service Requests
+              </h2>
+              <span className="inline-flex items-center px-2 py-0.5 rounded-full text-xs font-bold bg-amber-100 text-amber-900 border border-amber-200 tabular-nums">
+                {bookings.filter((b) => b.status === 'Pending').length} pending
+              </span>
+            </div>
+            <p className="text-xs text-slate-600">
+              All real incoming customer requests across your registered businesses · newest first
+            </p>
+          </div>
+
+          {businesses.length > 1 && (
+            <select
+              aria-label="Filter requests by business"
+              value={selectedRequestShopId}
+              onChange={(e) => setSelectedRequestShopId(e.target.value)}
+              className="px-3 py-1.5 text-xs font-medium text-slate-800 bg-white border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-600"
+            >
+              <option value="All">All my businesses ({businesses.length})</option>
+              {businesses.map((biz) => (
+                <option key={biz.id} value={String(biz.id)}>
+                  {biz.name}
+                </option>
+              ))}
+            </select>
+          )}
+        </div>
+
+        {/* Status Filter Tabs */}
+        {(() => {
+          const shopScoped =
+            selectedRequestShopId === 'All'
+              ? bookings
+              : bookings.filter((b) => String(b.business_id) === selectedRequestShopId);
+          const counts = {
+            All: shopScoped.length,
+            Pending: shopScoped.filter((b) => b.status === 'Pending').length,
+            Accepted: shopScoped.filter((b) => b.status === 'Accepted').length,
+            Rejected: shopScoped.filter((b) => b.status === 'Rejected').length,
+            Completed: shopScoped.filter((b) => b.status === 'Completed').length,
+          };
+          const filteredBookings =
+            requestStatusFilter === 'All'
+              ? shopScoped
+              : shopScoped.filter((b) => b.status === requestStatusFilter);
+          const activeUpdatingId = externalUpdatingBookingId ?? updatingBookingId;
+          const statusAction = onUpdateBookingStatus ?? handleUpdateBookingStatus;
+
+          return (
+            <>
+              <div className="px-5 py-3 border-b border-slate-200 flex flex-wrap items-center gap-1.5 bg-white">
+                {(['All', 'Pending', 'Accepted', 'Rejected', 'Completed'] as const).map((tab) => (
+                  <button
+                    key={tab}
+                    type="button"
+                    onClick={() => setRequestStatusFilter(tab)}
+                    className={`px-3 py-1.5 text-xs font-semibold rounded-lg border transition-colors whitespace-nowrap ${
+                      requestStatusFilter === tab
+                        ? 'bg-blue-700 text-white border-blue-700'
+                        : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-50'
+                    }`}
+                  >
+                    {tab} <span className="opacity-80 tabular-nums">({counts[tab]})</span>
+                  </button>
+                ))}
+              </div>
+
+              {loading && bookings.length === 0 ? (
+                <div className="p-8 text-center text-sm text-slate-500">
+                  Loading customer service requests...
+                </div>
+              ) : filteredBookings.length === 0 ? (
+                <div className="p-8 text-center space-y-1">
+                  <p className="text-sm font-semibold text-slate-900">
+                    {shopScoped.length === 0
+                      ? 'No incoming requests yet'
+                      : `No ${requestStatusFilter.toLowerCase()} requests`}
+                  </p>
+                  <p className="text-xs text-slate-600">
+                    {shopScoped.length === 0
+                      ? 'When customers submit a service request for any of your businesses, full request details will appear here automatically.'
+                      : 'Choose another status tab to inspect other requests.'}
+                  </p>
+                </div>
+              ) : (
+                <div className="divide-y divide-slate-200">
+                  {filteredBookings.map((booking) => {
+                    const isUpdating = String(activeUpdatingId) === String(booking.id);
+                    const statusClasses =
+                      booking.status === 'Completed'
+                        ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                        : booking.status === 'Accepted'
+                          ? 'bg-blue-50 text-blue-700 border-blue-200'
+                          : booking.status === 'Rejected'
+                            ? 'bg-red-50 text-red-700 border-red-200'
+                            : booking.status === 'Cancelled'
+                              ? 'bg-slate-100 text-slate-600 border-slate-200'
+                              : 'bg-amber-50 text-amber-800 border-amber-200';
+                    const timestampIso = booking.created_at;
+
+                    return (
+                      <article
+                        key={booking.id}
+                        className="p-5 flex flex-col lg:flex-row lg:items-center justify-between gap-4 hover:bg-slate-50/70 transition-colors"
+                      >
+                        <div className="space-y-2 min-w-0 flex-1">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <span className="text-sm font-bold text-slate-900">
+                              {booking.customer_name}
+                            </span>
+                            <span
+                              className={`inline-flex items-center px-2 py-0.5 rounded-md text-[11px] font-semibold border ${statusClasses}`}
+                            >
+                              {booking.status}
+                            </span>
+                            <span className="text-[11px] font-mono text-slate-400 tabular-nums">
+                              REQ-{String(booking.id).padStart(4, '0')}
+                            </span>
+                          </div>
+
+                          <dl className="grid grid-cols-1 sm:grid-cols-2 gap-x-6 gap-y-1 text-xs sm:text-sm">
+                            <div className="flex items-baseline gap-1.5 min-w-0">
+                              <dt className="font-semibold text-slate-500 shrink-0">Shop:</dt>
+                              <dd className="font-semibold text-slate-900 truncate">
+                                {booking.business_name}
+                              </dd>
+                            </div>
+                            <div className="flex items-baseline gap-1.5 min-w-0">
+                              <dt className="font-semibold text-slate-500 shrink-0">Email:</dt>
+                              <dd className="text-slate-700 truncate">
+                                {booking.customer_email || 'Not provided'}
+                              </dd>
+                            </div>
+                            <div className="flex items-baseline gap-1.5 min-w-0">
+                              <dt className="font-semibold text-slate-500 shrink-0">Mobile:</dt>
+                              <dd className="font-mono tabular-nums text-slate-700 truncate">
+                                {booking.phone || 'Not provided'}
+                              </dd>
+                            </div>
+                            <div className="flex items-baseline gap-1.5 min-w-0">
+                              <dt className="font-semibold text-slate-500 shrink-0">Received:</dt>
+                              <dd className="text-slate-700 tabular-nums truncate">
+                                {new Date(timestampIso).toLocaleString('en-IN', {
+                                  dateStyle: 'medium',
+                                  timeStyle: 'short',
+                                })}
+                              </dd>
+                            </div>
+                          </dl>
+
+                          <p className="text-xs text-slate-500">
+                            Service:{' '}
+                            <span className="font-medium text-slate-700">
+                              {booking.business_category || 'Local Service'}
+                            </span>{' '}
+                            <span aria-hidden="true">·</span> Preferred slot:{' '}
+                            <span className="font-medium text-slate-700">
+                              {booking.preferred_date}
+                            </span>
+                          </p>
+
+                          <p className="text-sm text-slate-800 whitespace-pre-wrap">
+                            {booking.message}
+                          </p>
+
+                          {(booking.accepted_at || booking.rejected_at || booking.completed_at) && (
+                            <p className="text-[11px] text-slate-500 tabular-nums">
+                              {booking.status === 'Accepted' && booking.accepted_at
+                                ? `Accepted on ${new Date(booking.accepted_at).toLocaleString('en-IN', { dateStyle: 'medium', timeStyle: 'short' })}`
+                                : booking.status === 'Rejected' && booking.rejected_at
+                                  ? `Rejected on ${new Date(booking.rejected_at).toLocaleString('en-IN', { dateStyle: 'medium', timeStyle: 'short' })}`
+                                  : booking.status === 'Completed' && booking.completed_at
+                                    ? `Completed on ${new Date(booking.completed_at).toLocaleString('en-IN', { dateStyle: 'medium', timeStyle: 'short' })}`
+                                    : null}
+                            </p>
+                          )}
+                        </div>
+
+                        <div className="flex flex-wrap items-center gap-2 shrink-0">
+                          {booking.status === 'Pending' && (
+                            <>
+                              <button
+                                type="button"
+                                disabled={isUpdating}
+                                onClick={() => statusAction(booking.id, 'Accepted')}
+                                className="px-3.5 py-2 text-xs font-semibold text-white bg-emerald-600 hover:bg-emerald-700 disabled:opacity-60 rounded-lg transition-colors whitespace-nowrap"
+                              >
+                                Accept Request
+                              </button>
+                              <button
+                                type="button"
+                                disabled={isUpdating}
+                                onClick={() => statusAction(booking.id, 'Rejected')}
+                                className="px-3.5 py-2 text-xs font-semibold text-red-700 bg-red-50 hover:bg-red-100 border border-red-200 disabled:opacity-60 rounded-lg transition-colors whitespace-nowrap"
+                              >
+                                Reject Request
+                              </button>
+                            </>
+                          )}
+
+                          {booking.status === 'Accepted' && (
+                            <button
+                              type="button"
+                              disabled={isUpdating}
+                              onClick={() => statusAction(booking.id, 'Completed')}
+                              className="px-3.5 py-2 text-xs font-semibold text-white bg-blue-700 hover:bg-blue-800 disabled:opacity-60 rounded-lg transition-colors whitespace-nowrap"
+                            >
+                              Mark as Complete
+                            </button>
+                          )}
+                        </div>
+                      </article>
+                    );
+                  })}
+                </div>
+              )}
+            </>
+          );
+        })()}
+      </section>
+
+      {/* Unified Real-Time Notifications Inbox */}
+      {notifications && onMarkNotificationRead && onMarkAllNotificationsRead && (
         <OwnerRequestNotifications
           notifications={notifications}
           unreadCount={unreadCount}
           ownedBusinessCount={businesses.length}
           updatingBookingId={externalUpdatingBookingId ?? updatingBookingId}
-          heading="Customer Requests & Notifications"
+          heading="Recent Request Notifications"
           onMarkRead={onMarkNotificationRead}
           onMarkAllRead={onMarkAllNotificationsRead}
           onUpdateStatus={onUpdateBookingStatus ?? handleUpdateBookingStatus}
         />
-      ) : (
-        <section className="space-y-4">
-          <h2 className="text-lg font-bold text-slate-900">Customer Requests</h2>
-
-          {bookings.length === 0 ? (
-            <div className="bg-white border border-slate-200 rounded-xl p-8 text-center space-y-1">
-              <p className="text-sm font-semibold text-slate-900">No incoming requests yet</p>
-              <p className="text-xs text-slate-600">
-                When customers book a slot with any of your businesses, their requests will appear
-                here.
-              </p>
-            </div>
-          ) : (
-          <div className="bg-white border border-slate-200 rounded-xl shadow-sm divide-y divide-slate-200">
-            {bookings.map((booking) => (
-              <div
-                key={booking.id}
-                className="p-5 flex flex-col lg:flex-row lg:items-center justify-between gap-4"
-              >
-                <div className="space-y-1.5">
-                  <div className="flex flex-wrap items-center gap-2.5">
-                    <span className="text-sm font-bold text-slate-900">
-                      {booking.customer_name}
-                    </span>
-                    <span className="text-xs font-mono tabular-nums text-slate-600">
-                      {booking.phone}
-                    </span>
-                    <span
-                      className={`inline-flex items-center px-2 py-0.5 rounded-md text-xs font-semibold border ${
-                        booking.status === 'Completed'
-                          ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
-                          : booking.status === 'Accepted'
-                            ? 'bg-blue-50 text-blue-700 border-blue-200'
-                            : booking.status === 'Rejected'
-                              ? 'bg-red-50 text-red-700 border-red-200'
-                              : 'bg-amber-50 text-amber-800 border-amber-200'
-                      }`}
-                    >
-                      {booking.status}
-                    </span>
-                  </div>
-
-                  <p className="text-xs text-slate-500">
-                    For <span className="font-medium text-slate-700">{booking.business_name}</span>{' '}
-                    <span aria-hidden="true">·</span> Preferred slot:{' '}
-                    <span className="font-medium text-slate-700">{booking.preferred_date}</span>
-                  </p>
-
-                  <p className="text-sm text-slate-700">{booking.message}</p>
-                </div>
-
-                <div className="flex flex-wrap items-center gap-2 shrink-0">
-                  {booking.status === 'Pending' && (
-                    <>
-                      <button
-                        type="button"
-                        disabled={updatingBookingId === booking.id}
-                        onClick={() => handleUpdateBookingStatus(booking.id, 'Accepted')}
-                        className="px-3.5 py-2 text-xs font-semibold text-white bg-emerald-600 hover:bg-emerald-700 disabled:opacity-60 rounded-lg transition-colors whitespace-nowrap"
-                      >
-                        Accept Request
-                      </button>
-                      <button
-                        type="button"
-                        disabled={updatingBookingId === booking.id}
-                        onClick={() => handleUpdateBookingStatus(booking.id, 'Rejected')}
-                        className="px-3.5 py-2 text-xs font-semibold text-red-700 bg-red-50 hover:bg-red-100 border border-red-200 disabled:opacity-60 rounded-lg transition-colors whitespace-nowrap"
-                      >
-                        Reject Request
-                      </button>
-                    </>
-                  )}
-
-                  {booking.status === 'Accepted' && (
-                    <button
-                      type="button"
-                      disabled={updatingBookingId === booking.id}
-                      onClick={() => handleUpdateBookingStatus(booking.id, 'Completed')}
-                      className="px-3.5 py-2 text-xs font-semibold text-white bg-blue-700 hover:bg-blue-800 disabled:opacity-60 rounded-lg transition-colors whitespace-nowrap"
-                    >
-                      Mark Completed
-                    </button>
-                  )}
-                </div>
-              </div>
-            ))}
-          </div>
-        )}
-        </section>
       )}
         </>
       )}

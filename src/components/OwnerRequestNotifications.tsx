@@ -52,9 +52,20 @@ export function OwnerRequestNotifications({
   onOpenOwnerPortal,
 }: OwnerRequestNotificationsProps) {
   const [selectedNotifId, setSelectedNotifId] = useState<number | null>(null);
+  const [statusFilter, setStatusFilter] = useState<'All' | 'Pending' | 'Accepted' | 'Rejected' | 'Completed'>('All');
 
   // Show incoming request notifications sorted strictly newest first
   const requestNotifications = [...notifications].sort((a, b) => b.id - a.id);
+  const pendingCount = requestNotifications.filter((n) => (n.booking_status ?? 'Pending') === 'Pending').length;
+  const acceptedCount = requestNotifications.filter((n) => n.booking_status === 'Accepted').length;
+  const rejectedCount = requestNotifications.filter((n) => n.booking_status === 'Rejected').length;
+  const completedCount = requestNotifications.filter((n) => n.booking_status === 'Completed').length;
+
+  const filteredNotifications =
+    statusFilter === 'All'
+      ? requestNotifications
+      : requestNotifications.filter((n) => (n.booking_status ?? 'Pending') === statusFilter);
+
   const selectedNotif =
     selectedNotifId !== null
       ? requestNotifications.find((n) => n.id === selectedNotifId) ?? null
@@ -83,6 +94,11 @@ export function OwnerRequestNotifications({
             >
               {heading}
             </h2>
+            {pendingCount > 0 && (
+              <span className="inline-flex items-center px-2 py-0.5 rounded-full text-xs font-bold bg-amber-100 text-amber-900 border border-amber-200 tabular-nums">
+                {pendingCount} pending
+              </span>
+            )}
             {unreadCount > 0 && (
               <span className="inline-flex items-center px-2 py-0.5 rounded-full text-xs font-bold bg-red-600 text-white tabular-nums">
                 {unreadCount} unread
@@ -121,20 +137,53 @@ export function OwnerRequestNotifications({
         </div>
       </div>
 
+      {/* Status Tabs separating Pending / Accepted / Rejected / Completed */}
+      {requestNotifications.length > 0 && (
+        <div className="px-5 py-3 border-b border-slate-200 flex flex-wrap items-center gap-1.5 bg-white">
+          {(
+            [
+              { key: 'All', count: requestNotifications.length },
+              { key: 'Pending', count: pendingCount },
+              { key: 'Accepted', count: acceptedCount },
+              { key: 'Rejected', count: rejectedCount },
+              { key: 'Completed', count: completedCount },
+            ] as const
+          ).map((tab) => (
+            <button
+              key={tab.key}
+              type="button"
+              onClick={() => setStatusFilter(tab.key)}
+              className={`px-3 py-1.5 text-xs font-semibold rounded-lg border transition-colors whitespace-nowrap ${
+                statusFilter === tab.key
+                  ? 'bg-blue-700 text-white border-blue-700'
+                  : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-50'
+              }`}
+            >
+              {tab.key} <span className="opacity-80 tabular-nums">({tab.count})</span>
+            </button>
+          ))}
+        </div>
+      )}
+
       {/* Notifications List */}
-      {requestNotifications.length === 0 ? (
+      {filteredNotifications.length === 0 ? (
         <div className="p-8 text-center space-y-1">
-          <p className="text-sm font-semibold text-slate-900">No incoming requests yet</p>
+          <p className="text-sm font-semibold text-slate-900">
+            {requestNotifications.length === 0
+              ? 'No incoming requests yet'
+              : `No ${statusFilter.toLowerCase()} requests`}
+          </p>
           <p className="text-xs text-slate-600">
-            Whenever a customer sends a request to any of your shops, it will appear here in real
-            time.
+            {requestNotifications.length === 0
+              ? 'Whenever a customer sends a request to any of your shops, it will appear here in real time.'
+              : 'Select another status tab to view your other requests.'}
           </p>
         </div>
       ) : (
         <div
           className={`divide-y divide-slate-200 ${compact ? 'max-h-[460px] overflow-y-auto' : ''}`}
         >
-          {requestNotifications.map((notif) => {
+          {filteredNotifications.map((notif) => {
             const isUnread = notif.is_read === 0;
             const status: BookingStatus = notif.booking_status ?? 'Pending';
             const bookingId = notif.booking_id;
@@ -171,7 +220,7 @@ export function OwnerRequestNotifications({
                         />
                       )}
                       <span className="text-[11px] font-bold uppercase tracking-wider text-blue-700">
-                        {notif.title || 'New Customer Request'}
+                        {notif.title || 'New Service Request'}
                       </span>
                       <span
                         className={`inline-flex items-center px-2 py-0.5 rounded-md text-[11px] font-semibold border ${getStatusBadgeClasses(
@@ -190,13 +239,13 @@ export function OwnerRequestNotifications({
                     {/* Structured details matching owner notification spec */}
                     <dl className="grid grid-cols-1 sm:grid-cols-2 gap-x-6 gap-y-1 text-xs sm:text-sm">
                       <div className="flex items-baseline gap-1.5 min-w-0">
-                        <dt className="font-semibold text-slate-500 shrink-0">Business:</dt>
+                        <dt className="font-semibold text-slate-500 shrink-0">Shop:</dt>
                         <dd className="font-bold text-slate-900 truncate">
                           {notif.business_name || 'Your Business'}
                         </dd>
                       </div>
                       <div className="flex items-baseline gap-1.5 min-w-0">
-                        <dt className="font-semibold text-slate-500 shrink-0">Customer:</dt>
+                        <dt className="font-semibold text-slate-500 shrink-0">Request sent by:</dt>
                         <dd className="font-medium text-slate-900 truncate">
                           {notif.customer_name || 'Customer'}
                         </dd>
@@ -208,6 +257,12 @@ export function OwnerRequestNotifications({
                         </dd>
                       </div>
                       <div className="flex items-baseline gap-1.5 min-w-0">
+                        <dt className="font-semibold text-slate-500 shrink-0">Mobile:</dt>
+                        <dd className="font-mono tabular-nums text-slate-700 truncate">
+                          {notif.customer_phone || 'Not provided'}
+                        </dd>
+                      </div>
+                      <div className="flex items-baseline gap-1.5 min-w-0 sm:col-span-2">
                         <dt className="font-semibold text-slate-500 shrink-0">Date &amp; time:</dt>
                         <dd className="text-slate-700 tabular-nums truncate">{timestampLabel}</dd>
                       </div>
@@ -219,7 +274,7 @@ export function OwnerRequestNotifications({
                     </p>
                   </div>
 
-                  {/* Quick Accept / Reject / Complete Actions */}
+                  {/* Quick Accept / Reject / Mark as Complete Actions */}
                   {bookingId !== null && (
                     <div
                       className="flex flex-wrap items-center gap-2 shrink-0"
@@ -233,7 +288,7 @@ export function OwnerRequestNotifications({
                             onClick={() => onUpdateStatus(bookingId, 'Accepted')}
                             className="px-3.5 py-2 text-xs font-semibold text-white bg-emerald-600 hover:bg-emerald-700 disabled:opacity-60 rounded-lg transition-colors whitespace-nowrap"
                           >
-                            Accept
+                            Accept Request
                           </button>
                           <button
                             type="button"
@@ -241,7 +296,7 @@ export function OwnerRequestNotifications({
                             onClick={() => onUpdateStatus(bookingId, 'Rejected')}
                             className="px-3.5 py-2 text-xs font-semibold text-red-700 bg-red-50 hover:bg-red-100 border border-red-200 disabled:opacity-60 rounded-lg transition-colors whitespace-nowrap"
                           >
-                            Reject
+                            Reject Request
                           </button>
                         </>
                       )}
@@ -253,7 +308,7 @@ export function OwnerRequestNotifications({
                           onClick={() => onUpdateStatus(bookingId, 'Completed')}
                           className="px-3.5 py-2 text-xs font-semibold text-white bg-blue-700 hover:bg-blue-800 disabled:opacity-60 rounded-lg transition-colors whitespace-nowrap"
                         >
-                          Mark Completed
+                          Mark as Complete
                         </button>
                       )}
                     </div>
@@ -423,7 +478,7 @@ export function OwnerRequestNotifications({
                     }
                     className="px-4 py-2 text-xs font-semibold text-white bg-blue-700 hover:bg-blue-800 disabled:opacity-60 rounded-lg transition-colors"
                   >
-                    Mark Completed
+                    Mark as Complete
                   </button>
                 )}
 

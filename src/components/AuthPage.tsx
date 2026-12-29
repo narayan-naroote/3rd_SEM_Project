@@ -1,12 +1,14 @@
 import { useEffect, useRef, useState, type ChangeEvent, type FormEvent } from 'react';
 import { Camera, X } from 'lucide-react';
-import { ApiError, apiRequest } from '../utils/api';
-import { getOwnerInitials } from '../data/mediaCatalog';
-import type { AuthUser, UserRole } from '../types/marketplace';
+import { ApiError, apiRequest, type AuthDebugMeta } from '../utils/api';
+import { getDefaultAvatarForRole, type AuthUser, type UserRole } from '../types/marketplace';
 import { BrandLogo } from './BrandLogo';
+
+const DEBUG_AUTH = import.meta.env.DEV;
 
 interface AuthPageProps {
   initialRole?: UserRole;
+  initialMode?: 'login' | 'register';
   onAuthSuccess: (user: AuthUser, token: string) => void;
   onCancel: () => void;
 }
@@ -33,8 +35,13 @@ function getPasswordRules(value: string): PasswordRule[] {
 /**
  * Unified Login and Sign Up view supporting both 'customer' and 'owner' roles.
  */
-export function AuthPage({ initialRole = 'customer', onAuthSuccess, onCancel }: AuthPageProps) {
-  const [mode, setMode] = useState<'login' | 'register'>('login');
+export function AuthPage({
+  initialRole = 'customer',
+  initialMode = 'login',
+  onAuthSuccess,
+  onCancel,
+}: AuthPageProps) {
+  const [mode, setMode] = useState<'login' | 'register'>(initialMode);
   const [role, setRole] = useState<UserRole>(initialRole);
   const [name, setName] = useState('');
   const [email, setEmail] = useState('');
@@ -142,29 +149,70 @@ export function AuthPage({ initialRole = 'customer', onAuthSuccess, onCancel }: 
         } else {
           body = { name: name.trim(), email: normalizedEmail, password, role };
         }
-        const res = await apiRequest<{ token: string; user: AuthUser }>('/api/auth/register', {
+        const res = await apiRequest<{
+          token: string;
+          user: AuthUser;
+          debug?: AuthDebugMeta;
+        }>('/api/auth/register', {
           method: 'POST',
           body,
         });
+        if (DEBUG_AUTH) {
+          console.info('[DEBUG_AUTH][Sign-Up]', {
+            storage: res.debug?.storage ?? 'sqlite:marketplace.db (table: users)',
+            totalUsers: res.debug?.totalUsers,
+            role: res.user.role,
+            email: res.user.email,
+          });
+        }
         onAuthSuccess(res.user, res.token);
       } else {
-        const res = await apiRequest<{ token: string; user: AuthUser }>('/api/auth/login', {
+        const res = await apiRequest<{
+          token: string;
+          user: AuthUser;
+          debug?: AuthDebugMeta;
+        }>('/api/auth/login', {
           method: 'POST',
           body: { email: normalizedEmail, password },
         });
+        if (DEBUG_AUTH) {
+          console.info('[DEBUG_AUTH][Sign-In]', {
+            storage: res.debug?.storage ?? 'sqlite:marketplace.db (table: users)',
+            totalUsers: res.debug?.totalUsers,
+            result: 'OK',
+            role: res.user.role,
+            email: res.user.email,
+          });
+        }
         onAuthSuccess(res.user, res.token);
       }
     } catch (err) {
       if (err instanceof ApiError) {
+        if (DEBUG_AUTH) {
+          console.info(`[DEBUG_AUTH][${mode === 'register' ? 'Sign-Up' : 'Sign-In'}]`, {
+            storage: err.debug?.storage ?? 'sqlite:marketplace.db (table: users)',
+            totalUsers: err.debug?.totalUsers,
+            result: err.code ?? `HTTP_${err.status}`,
+            email: normalizedEmail,
+          });
+        }
         if (err.code === 'EMAIL_NOT_FOUND' || err.code === 'EMAIL_EXISTS' || err.code === 'INVALID_EMAIL') {
           setEmailError(err.message);
         } else if (err.code === 'WRONG_PASSWORD') {
           setPasswordError(err.message);
+        } else if (err.code === 'NETWORK_ERROR' || err.code === 'TIMEOUT') {
+          setError(err.message);
+        } else if (err.code === 'STORAGE_ERROR') {
+          setError(`Database error: ${err.message}`);
         } else {
           setError(err.message);
         }
       } else {
-        setError(err instanceof Error ? err.message : 'Authentication failed.');
+        setError(
+          err instanceof Error
+            ? err.message
+            : 'Unable to complete sign-in right now. Please try again.'
+        );
       }
     } finally {
       setLoading(false);
@@ -287,20 +335,11 @@ export function AuthPage({ initialRole = 'customer', onAuthSuccess, onCancel }: 
                 </span>
                 <div className="flex items-center gap-4 p-3 bg-slate-50 border border-slate-200 rounded-xl">
                   <div className="relative shrink-0">
-                    {profilePreviewUrl ? (
-                      <img
-                        src={profilePreviewUrl}
-                        alt="Profile preview"
-                        className="w-16 h-16 rounded-full object-cover object-top border-2 border-white shadow-sm bg-slate-200"
-                      />
-                    ) : (
-                      <div
-                        aria-hidden="true"
-                        className="w-16 h-16 rounded-full border-2 border-white shadow-sm bg-blue-100 text-blue-800 flex items-center justify-center text-lg font-bold select-none"
-                      >
-                        {name.trim() ? getOwnerInitials(name.trim()) : '?'}
-                      </div>
-                    )}
+                    <img
+                      src={profilePreviewUrl || getDefaultAvatarForRole(role)}
+                      alt={profilePreviewUrl ? 'Profile preview' : `Default ${role} avatar`}
+                      className="w-16 h-16 rounded-full object-cover object-top border-2 border-white shadow-sm bg-slate-100"
+                    />
                     {profilePreviewUrl && (
                       <button
                         type="button"
@@ -330,7 +369,11 @@ export function AuthPage({ initialRole = 'customer', onAuthSuccess, onCancel }: 
                       <span>{profileFile ? 'Change Photo' : 'Upload Photo'}</span>
                     </label>
                     <p className="text-[11px] text-slate-500">
-                      {profileFile ? profileFile.name : 'JPG, PNG, or WebP · Max 2 MB'}
+                      {profileFile
+                        ? profileFile.name
+                        : role === 'owner'
+                          ? 'Used across your account & shops · JPG, PNG, or WebP · Max 2 MB'
+                          : 'JPG, PNG, or WebP · Max 2 MB'}
                     </p>
                   </div>
                 </div>
