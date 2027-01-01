@@ -23,8 +23,16 @@ export function getDb(): DatabaseSync {
   const dbPath = path.resolve(process.cwd(), 'marketplace.db');
   const db = new DatabaseSync(dbPath);
   db.exec('PRAGMA foreign_keys = ON;');
-  db.exec('PRAGMA journal_mode = WAL;');
   db.exec('PRAGMA busy_timeout = 5000;');
+  // Flush any prior WAL frames into marketplace.db and write directly to the main file
+  // so accounts, shops, bookings, and notifications are never left stranded in a -wal file.
+  try {
+    db.exec('PRAGMA wal_checkpoint(TRUNCATE);');
+  } catch {
+    // Ignore if DB is not in WAL mode
+  }
+  db.exec('PRAGMA journal_mode = DELETE;');
+  db.exec('PRAGMA synchronous = FULL;');
 
   // Create relational schema matching project requirements
   db.exec(`
