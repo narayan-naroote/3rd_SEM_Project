@@ -1,0 +1,6 @@
+{
+  "name": "Local Business Marketplace",
+  "description": "A clean full-stack marketplace connecting local customers with neighborhood service providers, featuring live IST operating status and an owner management portal.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

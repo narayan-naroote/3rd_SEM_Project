@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 800 600" fill="none">
+  <rect width="800" height="600" fill="#EEF2FF"/>
+  <circle cx="400" cy="300" r="210" fill="#E0E7FF"/>
+  <rect x="190" y="160" width="420" height="250" rx="18" fill="#1E3A8A"/>
+  <rect x="215" y="185" width="370" height="200" rx="10" fill="#1E40AF"/>
+  <path d="M265 245 H380 M265 285 H470 M265 325 H420" stroke="#93C5FD" stroke-width="12" stroke-linecap="round"/>
+  <polygon points="400,105 520,150 400,195 280,150" fill="#F59E0B"/>
+  <rect x="340" y="410" width="120" height="22" rx="6" fill="#64748B"/>
+</svg>

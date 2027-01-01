@@ -1,0 +1,15 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" fill="none" role="img" aria-label="Default business owner avatar">
+  <defs>
+    <linearGradient id="ownerBg" x1="0" y1="0" x2="128" y2="128" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#0F172A" />
+      <stop offset="100%" stop-color="#115E59" />
+    </linearGradient>
+  </defs>
+  <rect width="128" height="128" rx="64" fill="url(#ownerBg)" />
+  <circle cx="64" cy="46" r="20" fill="#F8FAFC" />
+  <path d="M25 113c4-21 19-33 39-33s35 12 39 33v15H25v-15z" fill="#E2E8F0" />
+  <path d="M56 80h16l-8 18-8-18z" fill="#0D9488" />
+  <path d="M64 80l-7 7-5-7h12zm0 0l7 7 5-7H64z" fill="#CBD5E1" />
+  <circle cx="98" cy="96" r="14" fill="#0D9488" stroke="#0F172A" stroke-width="3" />
+  <path d="M91 96.5l4.2 4.2 9-9.2" stroke="#FFFFFF" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round" />
+</svg>

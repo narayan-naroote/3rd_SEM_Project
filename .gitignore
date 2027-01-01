@@ -1,0 +1,33 @@
+node_modules/
+build/
+dist/
+coverage/
+.DS_Store
+*.log
+.env*
+!.env.example
+# Local database
+*.db
+*.sqlite
+*.sqlite3
+
+# Uploaded user photos and shop images
+uploads/
+
+# Local environment files
+.env
+.env.local
+.env.production
+
+# Database
+*.db
+*.sqlite
+*.sqlite3
+
+# Uploaded photos
+uploads/
+
+# Environment secrets
+.env
+.env.local
+.env.production
